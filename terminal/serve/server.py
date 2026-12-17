@@ -625,6 +625,7 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve import grab_api  # noqa: E402  (Grab layer: docs/GRAB.md)
 from serve import lifeline  # noqa: E402
 from serve.structured import (  # noqa: E402
     StructuredOutputError, build_qwen_tool_call_structural_tag, extract_json, prepare_format, validated_json,
@@ -14311,6 +14312,8 @@ def make_handler(svc: Service):
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
             if path.startswith("/v1/") and self._foreign_page():
                 return
+            if path in grab_api.PATHS and self._foreign_page():   # Grab layer: as /v1
+                return
             if path == "/settings":
                 self._settings()
                 return
@@ -14372,7 +14375,7 @@ def make_handler(svc: Service):
                 return
             reserved = False
             try:
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses") or path in grab_api.INFERENCE_PATHS:
                     reserved = svc.reserve_inference()
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
@@ -14462,7 +14465,7 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses") or path in grab_api.INFERENCE_PATHS:
                     model_err = svc.check_model(req)
                     if model_err is not None:
                         self._json(404, responses_error_body(model_err["message"], "invalid_request_error",
@@ -14495,6 +14498,8 @@ def make_handler(svc: Service):
                     self._count_tokens(req)
                 elif path == "/v1/images/generations":
                     self._images(req)
+                elif path in grab_api.PATHS:                 # Grab layer: /tokenize, /detokenize, /completion
+                    grab_api.handle(self, svc, path, req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
