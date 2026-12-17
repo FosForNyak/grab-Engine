@@ -68,7 +68,16 @@ def main(argv: list[str] | None = None) -> int:
     setup.cmake_build(ROOT / "tools" / "vision", vis, "strata-vision", ["-DSTRATA_VISION_CUDA=ON", *defs], vcvars, vis / "build.bat")
     # Sanity-check that the built binary launches cleanly before packaging it for release (strata-poly --help exits 2).
     chk = subprocess.run([str(poly / setup.POLY_EXE), "--help"], capture_output=True, text=True)
-    if chk.returncode not in (0, 2):
+    # Grab layer: a CI runner has no NVIDIA driver (no nvcuda.dll), so there the DLLs are checked without launching.
+    if chk.returncode == 0xC0000135 and os.environ.get("GRAB_NO_GPU_RUNNER"):
+        sys.path.insert(0, str(ROOT.parent / "tools" / "grab"))
+        import pecheck  # noqa: E402
+        cuda = Path(os.environ.get("CUDA_PATH", ""))
+        err = pecheck.check(poly / setup.POLY_EXE, [*setup.cuda_lib_dirs(13), cuda / "bin" / "x64", cuda / "bin"])
+        if err:
+            sys.exit(err)
+        print("strata-poly.exe: only the NVIDIA driver's DLLs are missing on this runner; launch check skipped")
+    elif chk.returncode not in (0, 2):
         sys.exit(f"{poly / setup.POLY_EXE} --help failed (exit {chk.returncode}):\n{chk.stderr}")
     src = setup.source_hash(setup.ENGINE_SOURCES)
     meta = {"source": "release", "version": setup.source_version(), "archs": ARCHS, "cuda": f"{cuda_v[0]}.{cuda_v[1]}",
