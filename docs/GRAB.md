@@ -135,6 +135,23 @@ Grab сам качає готовий двигун з релізів цього 
 
 Локально без Windows можна перевірити тільки пакувальник: `python -m pytest tools/grab/test_bundle.py`.
 
+## Збірка з коду для Grab (швидко, для тестів)
+
+Grab уміє не тільки качати реліз, а й зібрати двигун з коду цього форку прямо на ПК: Налаштування → Модель →
+«Зібрати з коду». Він качає код гілки (git, якщо є, інакше zip), робить `terminal/.venv` системним Python і запускає
+`tools/grab/build_local.py build`. Скрипт ставить у цей `.venv` пакети з `requirements.txt` і
+`requirements-build.txt` (знову лише коли вони змінились), перевіряє інструменти й збирає `strata-poly` тільки для
+своєї карти (`setup.build_engine_poly`, тека `terminal/build-poly`). Другий раз збирається лише те, що змінилось.
+
+Скрипт нічого не ставить у систему: якщо бракує CUDA Toolkit, Visual Studio Build Tools, драйвера 580+ для CUDA 13
+чи самої відеокарти, він пише це рядком `GRAB-CHECK {...}` і зупиняється (код виходу 3). Перевірити, чого бракує:
+
+```bat
+terminal\.venv\Scripts\python.exe tools\grab\build_local.py check
+```
+
+Енкодер картинок за замовчуванням не збирається (`--vision gpu`, щоб зібрати). Тести: `python tools/grab/test_build_local.py`.
+
 ## Як оновлюватись з PolyStrata
 
 ```sh
