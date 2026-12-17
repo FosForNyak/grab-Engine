@@ -246,5 +246,115 @@ class PolyLp(Base):
         self.assertAlmostEqual(content[0]["logprob"], -0.1)
 
 
+def dist(prefix):
+    """A stand-in model: the log-probabilities of a few ids after `prefix` (sorted, the most likely first)."""
+    h = sum((i + 1) * t for i, t in enumerate(prefix)) % 7
+    return [(65 + (h + j) % 5, round(-0.25 * (j + 1) - 0.01 * h, 6)) for j in range(4)]
+
+
+def entries(head, prefix, token):
+    """The line grab_lp.hpp writes: the token's own logprob (or -50 when it is not among them), then the top ones."""
+    d = dict(dist(prefix))
+    return f"{head} {d.get(token, -50.0):.6f} " + " ".join(f"{i}:{v:.6f}" for i, v in dist(prefix)) + "\n"
+
+
+class PolyPromptEngine(PolyWithLp):
+    """strata-poly started with --grab-prompt-probs: prompt_logprobs=1 in its INFO, PLP lines for plogprobs=K
+    pfrom=F (one for each prompt position from F, as the engine's line reader keeps them), and the LP line of a
+    one-token reply from the same stand-in model, so both ways of asking can be compared."""
+    info = {"co_read": 1, "sessions": 1, "logit_bias": 1, "logprobs": 1, "logprobs_max": 4096, "prompt_logprobs": 1}
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.sampling, self.lp_lines = dict(sampling or {}), LPLines(cancel)
+        self.calls = getattr(self, "calls", 0) + 1
+        keys = __import__("serve.server", fromlist=["StrataEngine"]).StrataEngine.sampling_keys(self.sampling)
+        self.keys = keys
+        p = self.sampling.get(grab_api.PROMPT_KEY)
+        if p:
+            for pos in range(p[1], len(ids)):
+                grab_api.prompt_line(cancel, entries(f"PLP {pos}", ids[:pos], ids[pos]))
+            grab_api.prompt_line(cancel, entries(f"PLP {p[1]}", ids[:p[1]], ids[p[1]]))   # read twice: counted once
+        t = dist(ids)[0][0]
+        self.lp_lines.append((t, entries("LP", ids, t)))
+        yield t
+
+
+class PromptProbs(Base):
+    engine_cls = PolyPromptEngine
+
+    def test_one_pass_gives_what_one_request_a_token_gives(self):
+        """The lab's question: the top K before each answer token.  One request with n_prompt_probs gives the same
+        ids and numbers as a request for each token with n_probs."""
+        a, b = [104, 105, 32], [65, 66, 67, 68, 69]
+        code, one = self.post("/completion", {"prompt": a + b, "n_predict": 1, "n_prompt_probs": 4,
+                                              "prompt_probs_from": len(a)})
+        self.assertEqual(code, 200, one)
+        self.assertEqual(self.engine.calls, 1)
+        self.assertIn(f" plogprobs=4 pfrom={len(a)}", self.engine.keys)
+        self.assertEqual([e["pos"] for e in one["prompt_probabilities"]], list(range(len(a), len(a) + len(b))))
+        for k in range(len(b)):
+            code, each = self.post("/completion", {"prompt": a + b[:k], "n_predict": 1, "n_probs": 4})
+            self.assertEqual(code, 200, each)
+            want = [(e["id"], e["logprob"]) for e in each["completion_probabilities"][0]["top_logprobs"]]
+            got = one["prompt_probabilities"][k]
+            self.assertEqual([(e["id"], e["logprob"]) for e in got["top_logprobs"]], want)
+            self.assertEqual(got["id"], b[k])
+            self.assertEqual(got["logprob"], dict(dist(a + b[:k])).get(b[k], -50.0))
+
+    def test_the_prompt_token_is_not_added_to_the_top(self):
+        code, out = self.post("/completion", {"prompt": [104, 1, 2], "n_predict": 1, "n_prompt_probs": 2})
+        self.assertEqual(code, 200, out)
+        first = out["prompt_probabilities"][0]
+        self.assertEqual((first["pos"], first["id"], first["logprob"]), (1, 1, -50.0))
+        self.assertEqual(len(first["top_logprobs"]), 2)
+        self.assertNotIn(1, [e["id"] for e in first["top_logprobs"]])
+        self.assertEqual(out["n_prompt_probs"], 2)
+
+    def test_refusals(self):
+        for body, word in (({"prompt": "ab", "n_prompt_probs": -1}, "n_prompt_probs"),
+                           ({"prompt": "ab", "n_prompt_probs": True}, "n_prompt_probs"),
+                           ({"prompt": "ab", "n_prompt_probs": 2, "prompt_probs_from": 0}, "prompt_probs_from"),
+                           ({"prompt": "ab", "n_prompt_probs": 2, "prompt_probs_from": 2}, "prompt_probs_from"),
+                           ({"prompt": "a", "n_prompt_probs": 2}, "prompt_probs_from")):
+            code, out = self.post("/completion", {"n_predict": 1, **body})
+            self.assertEqual(code, 400, body)
+            self.assertIn(word, out["error"]["message"])
+
+    def test_an_engine_without_the_flag_is_a_400(self):
+        self.engine.info = {**PolyWithLp.info}
+        code, out = self.post("/completion", {"prompt": "abc", "n_predict": 1, "n_prompt_probs": 2})
+        self.assertEqual(code, 400)
+        self.assertIn("--grab-prompt-probs", out["error"]["message"])
+
+    def test_a_missing_line_is_an_error_not_a_short_list(self):
+        eng = self.engine
+        real = PolyPromptEngine.generate
+        def short(ids, max_new, sampling, cancel, embeddings=None):
+            sampling = dict(sampling)
+            k, f = sampling[grab_api.PROMPT_KEY]
+            sampling[grab_api.PROMPT_KEY] = (k, f + 1)   # the engine skips the first line
+            yield from real(eng, ids, max_new, sampling, cancel, embeddings)
+        eng.generate = short
+        code, out = self.post("/completion", {"prompt": "abcd", "n_predict": 1, "n_prompt_probs": 2})
+        self.assertGreaterEqual(code, 500, out)
+
+    def test_a_client_cannot_set_the_key(self):
+        """PROMPT_KEY's value is a tuple: the same key in a JSON request does not reach the GEN line."""
+        code, out = self.post("/v1/chat/completions", {
+            "model": "strata", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1,
+            grab_api.PROMPT_KEY: [4, 1], "chat_template_kwargs": {"enable_thinking": False}})
+        self.assertEqual(code, 200, out)
+        self.assertNotIn("plogprobs", self.engine.keys)
+        self.assertEqual(grab_api.prompt_key({grab_api.PROMPT_KEY: [4, 1]}), "")
+        self.assertEqual(grab_api.prompt_key({grab_api.PROMPT_KEY: (4, 0)}), "")
+        self.assertEqual(grab_api.prompt_key({grab_api.PROMPT_KEY: (4, 2)}), " plogprobs=4 pfrom=2")
+
+    def test_k_is_capped_by_the_engine(self):
+        self.engine.info = {**PolyPromptEngine.info, "logprobs_max": 3}
+        code, out = self.post("/completion", {"prompt": "abc", "n_predict": 1, "n_prompt_probs": 4096})
+        self.assertEqual((code, out["n_prompt_probs"]), (200, 3))
+        self.assertIn(" plogprobs=3 pfrom=1", self.engine.keys)
+
+
 if __name__ == "__main__":
     unittest.main()
