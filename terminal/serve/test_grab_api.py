@@ -178,7 +178,7 @@ class Poly(Base):
 
 class PolyWithLp(LpEngine):
     """strata-poly with the Grab layer's LP lines (engine/src/poly/grab_lp.hpp): logprobs=1 in its INFO, and the
-    top K may hold the chosen token itself, as Strata's own engine writes them."""
+    top K may hold the chosen token itself, as the engine itself writes them."""
     info = {"co_read": 1, "sessions": 1, "logit_bias": 1, "logprobs": 1}
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
