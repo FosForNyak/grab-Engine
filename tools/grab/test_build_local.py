@@ -39,11 +39,11 @@ class Check(unittest.TestCase):
 
     def test_no_toolkit(self):
         f = self.run_check(cuda=None)
-        self.assertTrue(any("CUDA Toolkit" in m for m in f["missing"]))
+        self.assertTrue([m["what"] for m in f["missing"]] == ["cuda"])
 
     def test_old_driver_for_cuda13(self):
         f = self.run_check(cards=({**CARD, "driver": "560.94"},))
-        self.assertTrue(any("driver 580" in m for m in f["missing"]))
+        self.assertTrue([m["what"] for m in f["missing"]] == ["driver"])
 
     def test_cuda12_is_fine_for_rtx40(self):
         f = self.run_check(cuda=(12, 6), cards=({**CARD, "driver": "560.94"},))
@@ -52,7 +52,7 @@ class Check(unittest.TestCase):
     def test_no_compiler_on_windows(self):
         with mock.patch.object(S, "WIN", True):
             f = self.run_check(vc=False)
-        self.assertTrue(any("Visual Studio" in m for m in f["missing"]))
+        self.assertTrue([m["what"] for m in f["missing"]] == ["compiler"])
 
 
 class Build(unittest.TestCase):
