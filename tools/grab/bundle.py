@@ -121,7 +121,12 @@ def clean(tree: Path) -> None:
 
 def zip_tree(tree: Path, dest: Path) -> None:
     """Every file under `tree`, paths relative to it, in a stable order (Grab unpacks it into engine/<tag>/)."""
-    files = sorted((p for p in tree.rglob("*") if p.is_file() and not p.is_symlink()), key=lambda p: p.relative_to(tree).as_posix())
+    root = tree.resolve()
+
+    def inside(p: Path) -> bool:   # a symlink is kept as a copy of its file (Linux python3 -> python3.12), never outside
+        return not p.is_symlink() or p.resolve().is_relative_to(root)
+
+    files = sorted((p for p in tree.rglob("*") if p.is_file() and inside(p)), key=lambda p: p.relative_to(tree).as_posix())
     tmp = dest.with_name(dest.name + ".part")
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True,
                          strict_timestamps=False) as z:      # pip leaves some files dated 1970

@@ -43,3 +43,17 @@ def test_bad_tag_is_refused(tmp_path):
         assert e.code not in (0, None)
     else:
         raise AssertionError("a tag with a slash was accepted")
+
+
+def test_symlink_inside_is_copied_outside_is_not(tmp_path):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "python3.12").write_text("py")
+    (tree / "python3").symlink_to("python3.12")
+    (tmp_path / "secret").write_text("no")
+    (tree / "out").symlink_to(tmp_path / "secret")
+    z = tmp_path / "t.zip"
+    bundle.zip_tree(tree, z)
+    names = zipfile.ZipFile(z).namelist()
+    assert "python3" in names and "out" not in names
+    assert zipfile.ZipFile(z).read("python3") == b"py"
