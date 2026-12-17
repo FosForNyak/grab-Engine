@@ -84,6 +84,49 @@
 - Потоковий `/completion`.
 - Рівні думання й шаблон для інших моделей, якщо Grab їх використовуватиме.
 
+## Реліз для Grab (двигун одним архівом)
+
+Grab сам качає готовий двигун з релізів цього форку, тож на ПК не треба ні CUDA Toolkit, ні Visual Studio, ні Python.
+
+**Що лежить у релізі `grab-vN`:**
+
+- `polystrata-grab-grab-vN-windows-x64.zip`: увесь PolyStrata, як його лишає setup після першого встановлення:
+  `terminal/` з сервером, свій Python у `terminal/python/` з пакетами і бібліотеками CUDA 13 з pip, `strata-poly.exe` і
+  `strata-vision.exe` у `terminal/engine-poly/`, `START-HERE.bat`, і `GRAB-ENGINE.json` з тегом, комітом і картами.
+- `polystrata-grab-grab-vN-windows-x64.zip.sha256`: хеш архіву, Grab звіряє його перед розпаковкою.
+- `strata-poly-windows-x64-<src>.zip`: голий двигун у форматі PolyStrata (на випадок `STRATA_POLY_PREBUILT_URL`).
+
+Збирає це `.github/workflows/grab-release.yml` на `windows-2022` від GitHub: ставить CUDA 13.0.2
+(`Jimver/cuda-toolkit`), будує `terminal/tools/make_poly_release.py` (карти `75;86;89;120`: RTX 20, 30, 40, 50; змінна
+`GRAB_POLY_ARCHS`), потім пакує `tools/grab/bundle.py`. Бібліотеки CUDA беруться з колес NVIDIA на pip (`nvidia-cublas`,
+`nvidia-cuda-runtime`), тих самих, що ставить setup.py; їх дозволено поширювати за ліцензією NVIDIA CUDA EULA.
+
+**Як випустити перший реліз:**
+
+1. Увімкни Actions у форку: Settings → Actions → General → Allow all actions (у форках вони вимкнені, доки їх не
+   увімкнути). Там само в Workflow permissions дозволь Read and write.
+2. Спершу пробний прогін без релізу: Actions → Grab release → Run workflow (тег `grab-dev`). Збірка йде довго, до
+   кількох годин; результат лежить в Artifacts прогону 7 днів.
+3. Якщо прогін зелений, постав тег і запуш його:
+   ```
+   git tag grab-v1
+   git push origin grab-v1
+   ```
+   Workflow сам створить реліз `grab-v1` з трьома файлами.
+4. У Grab в `assets/engine.json` має стояти той самий тег (`grab-v1`). Хеш Grab бере з релізу, але його можна й
+   вписати в `sha256`, тоді він важить більше за той, що на GitHub.
+
+**Як перевірити архів руками на ПК:**
+
+1. Скачай `polystrata-grab-grab-v1-windows-x64.zip` і `.sha256` з релізу.
+2. У PowerShell: `Get-FileHash .\polystrata-grab-grab-v1-windows-x64.zip` — хеш має збігтися з тим, що в `.sha256`.
+3. Розпакуй у будь-яку теку, наприклад `D:\test-engine`, і в ній запусти
+   `terminal\python\python.exe terminal\serve\server.py --help`: має вивести довідку сервера без помилок.
+4. `terminal\engine-poly\strata-poly.exe --help` має вивести довідку двигуна (код виходу 2 — це нормально).
+5. `START-HERE.bat` у цій теці налаштовує модель так само, як у звичайному PolyStrata.
+
+Локально без Windows можна перевірити тільки пакувальник: `python -m pytest tools/grab/test_bundle.py`.
+
 ## Як оновлюватись з PolyStrata
 
 ```sh

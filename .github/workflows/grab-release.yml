@@ -1,0 +1,108 @@
+name: Grab release
+
+# Grab layer. Builds the Windows x64 CUDA engine (strata-poly + strata-vision, CUDA 13.0) with
+# terminal/tools/make_poly_release.py, then packs the whole server with its own Python, the pip packages and the
+# CUDA runtime from pip into one zip that Grab downloads on first run (tools/grab/bundle.py).
+#
+# - push a tag grab-v<N> (for example grab-v1): builds and publishes a GitHub release with
+#     polystrata-grab-<tag>-windows-x64.zip, its .sha256 and the bare strata-poly zip;
+# - Run workflow by hand: builds only and keeps the zips as a workflow artifact for 7 days.
+#
+# The CUDA runtime DLLs come from NVIDIA's pip wheels (nvidia-cublas, nvidia-cuda-runtime), the same ones setup.py
+# installs on a user's PC; they are redistributable under the NVIDIA CUDA EULA's redistribution terms (attachment A).
+
+on:
+  push:
+    tags: ["grab-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Name used inside the zip (no release is published from a manual run)"
+        default: "grab-dev"
+      archs:
+        description: "CUDA architectures (75 RTX 20, 86 RTX 30, 89 RTX 40, 120 RTX 50)"
+        default: "75;86;89;120"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: grab-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    permissions:
+      contents: write   # gh release create on a tag
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      GRAB_POLY_ARCHS: ${{ github.event_name == 'push' && '75;86;89;120' || inputs.archs }}
+      PYTHONUTF8: "1"
+    steps:
+      - name: Work folders
+        shell: pwsh
+        run: |
+          "OUT=$env:RUNNER_TEMP\poly" >> $env:GITHUB_ENV
+          "DIST=$env:RUNNER_TEMP\dist" >> $env:GITHUB_ENV
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # CUDA 13.0 exactly: the CUDA libraries setup.py installs from pip are 13.0, and make_poly_release.py refuses
+      # any other nvcc. The local installer brings the whole toolkit (about 3 GB, 10-15 minutes).
+      - name: Install CUDA 13.0
+        id: cuda
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: "13.0.2"
+          method: local
+          use-github-cache: false
+
+      - name: Python environment for setup.py
+        shell: pwsh
+        working-directory: terminal
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-build.txt
+
+      - name: Build strata-poly and strata-vision
+        shell: pwsh
+        working-directory: terminal
+        env:
+          STRATA_NVCC: ${{ steps.cuda.outputs.CUDA_PATH }}\bin\nvcc.exe
+        run: |
+          & $env:STRATA_NVCC --version
+          .\.venv\Scripts\python.exe tools\make_poly_release.py "$env:OUT"
+          Get-ChildItem "$env:OUT\*.zip"
+
+      - name: Pack the Grab engine bundle
+        shell: pwsh
+        run: |
+          python tools\grab\bundle.py --poly "$env:OUT" --tag "$env:TAG" --out "$env:DIST" --target windows-x86_64
+          Copy-Item "$env:OUT\strata-poly-windows-x64-*.zip" "$env:DIST\"
+          Get-ChildItem "$env:DIST" | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grab-engine-${{ env.TAG }}
+          path: ${{ env.DIST }}
+          retention-days: 7
+          compression-level: 0
+
+      - name: Publish the release
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = Get-ChildItem "$env:DIST" -File | ForEach-Object { $_.FullName }
+          gh release create "$env:TAG" @files --repo "${{ github.repository }}" --title "Grab engine $env:TAG" `
+            --notes "Engine for Grab: Windows x64, CUDA 13.0 (archs $env:GRAB_POLY_ARCHS), commit ${{ github.sha }}. Grab downloads polystrata-grab-$env:TAG-windows-x64.zip and checks it against the .sha256 beside it."

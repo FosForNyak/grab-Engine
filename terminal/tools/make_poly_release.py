@@ -14,6 +14,7 @@ stale incremental objects from an earlier header layout (#439, #448, #492); pass
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,9 @@ sys.path.insert(0, str(ROOT))
 import setup  # noqa: E402
 
 ARCHS = [75, 80, 86, 89, 120]   # RTX 20, A100 and A-series, RTX 30, RTX 40, RTX 50
+# Grab layer: GRAB_POLY_ARCHS="75;86;89;120" builds fewer cards, so the CI release fits a hosted runner's time limit.
+if os.environ.get("GRAB_POLY_ARCHS"):
+    ARCHS = [int(a) for a in os.environ["GRAB_POLY_ARCHS"].replace(",", ";").split(";") if a.strip()]
 
 
 def prepare_poly_build_dir(poly: Path, reuse_build: bool) -> None:
