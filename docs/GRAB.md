@@ -46,21 +46,27 @@
 - Текст у `prompt` завжди простий текст: спецтокени в ньому не стають керуючими. Хто хоче спецтокени, передає їхні id.
 - `n_probs` обрізається до 20 (стеля двигуна), відповідь каже це в полі `n_probs`.
 - `logit_bias` обрізається до ±100 (лабораторія шле 1000).
-- На двигуні без `LP` (поки це `strata-poly`) `n_probs` > 0 дає 400 з поясненням, а не порожній список. Коли
-  двигун почне писати `logprobs=1` у своєму рядку `INFO`, перевірка сама пропустить запит.
+- На двигуні без `LP` (старий `strata-poly`) `n_probs` > 0 дає 400 з поясненням, а не порожній список. Двигун, що
+  пише `logprobs=1` у своєму рядку `INFO` (шар B), перевірку проходить.
 - Без потоку (`stream`), запит іде через звичайну чергу сервера та кеш префіксів.
 
 Єдина зміна в коді upstream: 7 рядків маршрутизації в `terminal/serve/server.py` (`_post`), позначені `Grab layer`.
 Тести: `terminal/serve/test_grab_api.py`.
 
-### Шар B: імовірності в `strata-poly` (`engine/src/poly/main.cpp`) — наступне
+### Шар B: імовірності в `strata-poly` — зроблено, на картці не перевірено
 
-- Прочитати ключ `logprobs=K` у рядку `GEN` і писати `LP <logprob> id:logprob …` після кожного `T <id>`, у тому ж
-  форматі, що й `engine/src/program/generate.cpp`. Top-K є готовий у `sparse_logits.hpp`.
-- Почати з відповіді в один токен (`n_predict` 1): саме так лабораторія оцінює текст, і там немає кроків MTP.
-- Потім довгі відповіді: логіти кожного прийнятого токена у вікні перевірки MTP.
-- Писати `logprobs=1` в `INFO` лише тоді, коли це працює.
-- Перевіряти лише на справжній картці (CUDA). Тут немає GPU.
+- Новий файл `engine/src/poly/grab_lp.hpp`: читає ключі `logprobs=K` (0..20) і `allowed=a,b,c` з рядка `GEN` і пише
+  `LP <logprob> id:logprob …` у тому ж форматі, що й двигун Flash-Next (`emit_lp_line` у
+  `engine/src/program/generate.cpp`). Імовірності беруться з сирих логітів, до температури, штрафів і `logit_bias`.
+- `engine/src/poly/main.cpp`, 14 рядків з позначкою `Grab layer`: після кожного `T <id>` рядок `LP`, і `logprobs=1` у
+  рядку `INFO`. Логіти беруться так само, як для вже наявного `--top-probs` (`Session::picked_from`): з таким
+  запитом кожен токен вибирається на CPU, тому швидкий вибір на картці для нього вимкнено. Запити без `logprobs`
+  працюють як раніше.
+- Довгі відповіді теж мають `LP` для кожного токена, і з MTP: кожен прийнятий токен проходить через той самий вибір
+  (так видно з коду; на картці не перевірено).
+- Пакетні слоти (`--batch` / `"parallel"`): `LP` лише для першого токена, як і в Flash-Next; сервер і так приймає там
+  `logprobs` тільки з `max_tokens` 1.
+- Тест `poly_grab_lp_test` (`engine/src/poly/grab_lp_test.cpp`) перевіряє ключі й формат рядка без картки.
 
 ### Шар C: лабораторія Grab — після шару B
 
@@ -86,8 +92,35 @@ git fetch upstream
 git merge upstream/main
 ```
 
-Конфлікт можливий лише в 7 позначених рядках `server.py`. Потім:
+Конфлікт можливий лише в рядках з позначкою `Grab layer`: 7 у `terminal/serve/server.py`, 14 у
+`engine/src/poly/main.cpp` і 3 у `engine/cmake/strata_poly.cmake`. Потім:
 `cd terminal && python -m pytest serve/test_grab_api.py serve/test_logprobs.py`.
+
+## Як зібрати на своєму ПК (Windows, RTX 4060)
+
+Потрібні Visual Studio 2022 Build Tools з C++ і CUDA Toolkit 13.0–13.2 (як для будь-якої збірки PolyStrata з коду,
+[SOURCE_INSTALL.md](SOURCE_INSTALL.md)). Шар B змінює двигун, тож готовий двигун з релізу його не має: треба зібрати.
+
+Найпростіше, у папці форку, з якої запускається PolyStrata:
+
+```bat
+git fetch origin
+git checkout grab/poly-logprobs
+START-HERE.bat --update --build
+```
+
+`--update --build` збирає встановлений двигун наново з цього коду. Якщо PolyStrata стоїть в іншій папці, спершу
+`git clone https://github.com/FosForNyak/grab-Engine` і запусти `START-HERE.bat --build` там.
+
+Тільки двигун і тест, вручну, у «x64 Native Tools Command Prompt for VS 2022»:
+
+```bat
+cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DSTRATA_BUILD_TESTS=ON
+cmake --build build --target strata-poly poly_grab_lp_test
+build\poly_grab_lp_test.exe
+```
+
+`89` — це RTX 40. Тест має написати `grab_lp_test: ok`.
 
 ## Як перевірити на своєму ПК
 
@@ -99,5 +132,23 @@ curl.exe -s http://127.0.0.1:8080/completion -d "{\"prompt\": \"Столиця �
 curl.exe -s http://127.0.0.1:8080/completion -d "{\"prompt\": \"x\", \"n_predict\": 1, \"n_probs\": 5}"
 ```
 
-Очікується: у першому `<think>` розбитий на звичайні токени, а не один спецтокен; у другому продовження тексту;
-третій на Qwen4 поки дає 400 про `strata-poly` (до шару B).
+Очікується: у першому `<think>` розбитий на звичайні токени, а не один спецтокен; у другому продовження тексту.
+Третій зі старим двигуном дає 400 про `strata-poly`, а з двигуном шару B — `completion_probabilities` з 5
+варіантами.
+
+Перевірка шару B на Qwen4 (з двигуном цієї гілки):
+
+```powershell
+curl.exe -s http://127.0.0.1:8080/health
+curl.exe -s http://127.0.0.1:8080/completion -d "{\"prompt\": \"Столиця України - \", \"n_predict\": 4, \"n_probs\": 3, \"temperature\": 0}"
+curl.exe -s http://127.0.0.1:8080/v1/chat/completions -d "{\"model\": \"strata\", \"messages\": [{\"role\": \"user\", \"content\": \"Скажи одне слово\"}], \"max_tokens\": 8, \"reasoning_effort\": \"none\", \"logprobs\": true, \"top_logprobs\": 3}"
+```
+
+Що має бути:
+
+- У другому кожен із 4 токенів має `top_logprobs` з 3 варіантами, і з `temperature` 0 обраний токен стоїть першим.
+- У третьому `choices[0].logprobs.content` не порожній, і кожен `logprob` від'ємний або 0.
+- Відповідь та сама, що й без `n_probs` / `logprobs` (з `temperature` 0): порівняй `content` двох запитів.
+- Швидкість відповіді з імовірностями може бути трохи нижчою: токен вибирається на CPU. Без них — як раніше.
+
+Якщо щось не так, збережи вивід і лог сервера: це перевіряється лише на справжній картці.

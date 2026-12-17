@@ -13,6 +13,7 @@
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
 #include "sampler.hpp"
+#include "grab_lp.hpp"   // Grab layer: LP lines (docs/GRAB.md)
 #include "guesses.hpp"
 #include "suffix_tree.hpp"
 #include "conv_disk_writer.hpp"
@@ -3471,7 +3472,7 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
+                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 logprobs=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
@@ -5076,6 +5077,7 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+        const strata::poly::grab_lp::Request lp_req = strata::poly::grab_lp::parse(line);   // Grab layer: logprobs=K
         if (req_prefill_only && writing()) {
             std::printf("ERR prefill=1 requires all --batch slots to be idle\n");
             std::fflush(stdout);
@@ -5194,6 +5196,8 @@ int serve(Session& ss) {
                                                   gmask);
                 if (req_grammar) req_grammar->accept(first);
                 std::printf("T %d\n", (int) first);
+                if (lp_req.on())   // Grab layer: the LP line, from the logits the slot kept
+                    strata::poly::grab_lp::write(slots[(size_t) admit].first.data(), engine.n_vocab(), first, lp_req);
                 std::fflush(stdout);
                 r.produced = 1;
                 r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
@@ -5302,11 +5306,19 @@ int serve(Session& ss) {
                 // the answer's tokens: generate() flushes after each one it shows on its own and once after the
                 // tokens a verify step accepts, before the answer can end
                 const std::function<void()> flush_stdout = []() { std::fflush(stdout); };
+                // Grab layer: with logprobs=K every token is picked on the host from logits that stay readable
+                // (Session::picked_from, as --top-probs reads them); without the key nothing changes
+                struct ReadsLogits {
+                    Session& ss;
+                    ~ReadsLogits() { ss.reads_logits = false; }
+                } reads_logits_guard{ss};
+                ss.reads_logits = lp_req.on();
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
                         first = t;
                         std::printf("T %d\n", (int) t);
+                        if (lp_req.on()) strata::poly::grab_lp::write(ss.picked_from, engine.n_vocab(), t, lp_req);
                     },
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         if (first) {

@@ -176,5 +176,40 @@ class Poly(Base):
         self.assertEqual(code, 200, out)
 
 
+class PolyWithLp(LpEngine):
+    """strata-poly with the Grab layer's LP lines (engine/src/poly/grab_lp.hpp): logprobs=1 in its INFO, and the
+    top K may hold the chosen token itself, as Strata's own engine writes them."""
+    info = {"co_read": 1, "sessions": 1, "logit_bias": 1, "logprobs": 1}
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.sampling, self.lp_lines = dict(sampling or {}), LPLines(cancel)
+        for t in MockEngine.generate(self, ids, max_new, sampling, cancel, embeddings):
+            self.lp_lines.append((t, f"LP -0.100000 {t}:-0.100000 33:-3.000000\n"))
+            yield t
+
+
+class PolyLp(Base):
+    engine_cls = PolyWithLp
+
+    def test_n_probs_on_poly(self):
+        code, out = self.post("/completion", {"prompt": "x", "n_predict": 2, "n_probs": 2})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.engine.sampling.get("top_logprobs"), 2)
+        first = out["completion_probabilities"][0]
+        self.assertEqual(first["id"], ord("H"))
+        ids = [e["id"] for e in first["top_logprobs"]]
+        self.assertEqual(ids, [ord("H"), 33])        # the chosen token once, not twice
+
+    def test_chat_logprobs_on_poly(self):
+        code, out = self.post("/v1/chat/completions", {
+            "model": "strata", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+            "logprobs": True, "top_logprobs": 2,
+            "chat_template_kwargs": {"enable_thinking": False}})
+        self.assertEqual(code, 200, out)
+        content = out["choices"][0]["logprobs"]["content"]
+        self.assertEqual(len(content), 2)
+        self.assertAlmostEqual(content[0]["logprob"], -0.1)
+
+
 if __name__ == "__main__":
     unittest.main()
