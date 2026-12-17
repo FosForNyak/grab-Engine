@@ -14,7 +14,11 @@ control or special token written in it is encoded as the characters it is, never
 (`plain=` covers the whole string).  A caller that wants control tokens sends their ids in a token-id prompt.
 
 Limits (read from the code, not measured):
-- `n_probs` is capped at 20, the engine's own cap for `logprobs=K`; the reply says so in `n_probs`.
+- `n_probs` is capped at what the engine says in its INFO line (`logprobs_max`): 4096 for strata-poly with the Grab
+  layer, 20 for an engine that does not say (Flash-Next `strata`).  The reply says the K it used in `n_probs`.  The
+  server's OpenAI routes keep their cap of 20: the wider K travels only in WIDE_KEY, which a JSON request cannot set.
+- `logit_bias` is clamped to +-100 (PolyStrata's own range).  The probabilities are read from the raw logits, before
+  any bias, so a bias never changes them; with `n_predict` 1 it only changes which token the reply text holds.
 - `strata-poly` (Qwen4, GLM, DeepSeek...) does not write LP lines yet, so `n_probs` > 0 is a 400 there until it
   reports `logprobs=1` in its INFO line; the Flash-Next `strata` engine writes them.
 - with batch slots (`--parallel`) the engine writes LP lines only for one-token replies (`n_predict` 1).
@@ -33,8 +37,13 @@ INFERENCE_PATHS = ("/completion",)
 #: every route of this layer
 PATHS = ("/tokenize", "/detokenize") + INFERENCE_PATHS
 
-#: the engine's cap on logprobs=K (generate.cpp: "logprobs=K (0..20)")
+#: the cap on logprobs=K of an engine that does not report its own (generate.cpp: "logprobs=K (0..20)")
 MAX_PROBS = 20
+#: strata-poly's cap with the Grab layer (engine/src/poly/grab_lp.hpp kMaxK), reported as logprobs_max in its INFO
+WIDE_MAX_PROBS = 4096
+#: sampling key for a K above 20: the value is a tuple (K,), which no JSON request can produce, so only this layer
+#: sets it (the server's GEN line reads it, marked Grab layer); like HOLD_KEY, it is the server's, never a client's
+WIDE_KEY = "_grab_logprobs"
 #: OpenAI's (and PolyStrata's logit_bias.py) range for a bias; llama-server takes any number
 MAX_BIAS = 100.0
 
@@ -107,6 +116,25 @@ def llama_bias(value):
     if isinstance(value, list):
         return [[e[0], clamp(e[1])] if isinstance(e, (list, tuple)) and len(e) == 2 else e for e in value]
     return value
+
+
+def max_probs(svc) -> int:
+    """The engine's own cap on logprobs=K (its INFO's logprobs_max), at most WIDE_MAX_PROBS; MAX_PROBS when it does not
+    say."""
+    info = getattr(svc.engine, "info", None) or {}
+    m = info.get("logprobs_max")
+    if isinstance(m, int) and not isinstance(m, bool) and m > 0:
+        return min(m, WIDE_MAX_PROBS)
+    return MAX_PROBS
+
+
+def wide_k(sampling) -> int | None:
+    """The K this layer put in WIDE_KEY, or None (the server's GEN line, Grab layer)."""
+    v = (sampling or {}).get(WIDE_KEY)
+    if isinstance(v, tuple) and len(v) == 1 and isinstance(v[0], int) and not isinstance(v[0], bool) \
+            and 0 < v[0] <= WIDE_MAX_PROBS:
+        return v[0]
+    return None
 
 
 def logprobs_supported(svc) -> bool:
@@ -189,7 +217,7 @@ def completion(svc, req: dict, cancel) -> dict:
     n_probs = req.get("n_probs", 0)
     if isinstance(n_probs, bool) or not isinstance(n_probs, int) or n_probs < 0:
         raise ValueError("n_probs: a whole number, 0 or more")
-    k = min(n_probs, MAX_PROBS)
+    k = min(n_probs, WIDE_MAX_PROBS)                 # the engine's own cap is known once it is loaded (below)
     n_predict = S.token_limit(req.get("n_predict", req.get("max_tokens")), "n_predict") or 0
     ids = prompt_ids(svc, req.get("prompt", ""))
     if not ids:
@@ -202,8 +230,6 @@ def completion(svc, req: dict, cancel) -> dict:
     bias = llama_bias(req.get("logit_bias"))
     if bias:
         sampling["logit_bias"] = bias
-    if k:
-        sampling["logprobs"], sampling["top_logprobs"] = True, k
     S.check_request_sampling(sampling)
     S.stop_strings(sampling)
     S.validate_script_filter(sampling["script_filter"])
@@ -211,6 +237,11 @@ def completion(svc, req: dict, cancel) -> dict:
     if k and not logprobs_supported(svc):
         raise ValueError("n_probs: this engine (strata-poly) does not report token probabilities yet; "
                          "send n_probs 0, or see docs/GRAB.md")
+    k = min(k, max_probs(svc))
+    if k:
+        sampling["logprobs"], sampling["top_logprobs"] = True, min(k, MAX_PROBS)
+        if k > MAX_PROBS:
+            sampling[WIDE_KEY] = (k,)
     S.refuse_for_split(svc.engine, sampling)
     S.bias_api.validate_request(sampling, svc.engine, vocab_size(svc))
     ctx = svc.engine.max_context or getattr(svc.engine, "known_ctx", 0)

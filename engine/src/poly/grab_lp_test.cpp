@@ -47,7 +47,9 @@ int main() {
     expect(gl::parse("GENI 4 image_pad=9 logprobs=2 /tmp/x.bin 1,2").k == 2, "GENI with the key");
     expect(!gl::parse("GEN 8 logprobs=-1 1,2").on(), "negative K: off");
     expect(!gl::parse("GEN 8 logprobs=x 1,2").on(), "bad K: off");
-    expect(gl::parse("GEN 8 logprobs=99 1,2").k == gl::kMaxK, "K capped at 20");
+    expect(gl::parse("GEN 8 logprobs=99 1,2").k == 99, "K up to the cap kept");
+    expect(gl::parse("GEN 8 logprobs=4096 1,2").k == 4096, "K 4096 kept");
+    expect(gl::parse("GEN 8 logprobs=99999 1,2").k == gl::kMaxK, "K capped at kMaxK");
     expect(!gl::parse("GEN 8 1,2 logprobs=3").on(), "a key after the ids is not a key");
     expect(!gl::parse("GEN").on() && !gl::parse("").on(), "short lines");
 
@@ -109,6 +111,21 @@ int main() {
         r.k = 2;
         const std::string got = gl::line(big.data(), (int) big.size(), 12345, r);
         expect(got == "LP 0.000000 12345:0.000000 0:-110.000000\n", "large vocabulary");
+    }
+    {
+        // Grab's 4096: every entry of a 248k vocabulary row, in order, and the token's own probability
+        std::vector<float> big(248320);
+        for (size_t i = 0; i < big.size(); ++i) big[i] = (float) ((i * 2654435761u) % 10007) / 1000.0f;
+        gl::Request r;
+        r.k = 4096;
+        const std::string got = gl::line(big.data(), (int) big.size(), 7, r);
+        int entries = 0;
+        for (char c : got) entries += c == ':';
+        expect(entries == 4096, "K 4096 gives 4096 entries");
+        expect(got.size() < 4096 * 24, "a 4096 line stays under ~100 KB");
+        const double p = gl::prob(big.data(), (int) big.size(), 7);
+        expect(std::fabs(std::log(p) - lp_of(big, 7)) < 1e-6, "prob() is the token's own probability");
+        expect(std::isnan(gl::prob(big.data(), (int) big.size(), -1)), "prob() of no token: nan");
     }
     if (failed == 0) std::printf("grab_lp_test: ok\n");
     return failed == 0 ? 0 : 1;

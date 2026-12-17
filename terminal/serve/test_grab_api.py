@@ -128,10 +128,12 @@ class Completion(Base):
         self.assertEqual(self.engine.sampling.get("top_logprobs"), 2)
 
     def test_n_probs_is_capped(self):
+        """An engine that does not report logprobs_max (Flash-Next) keeps the cap of 20."""
         code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "n_probs": 4096})
         self.assertEqual(code, 200, out)
         self.assertEqual(out["n_probs"], grab_api.MAX_PROBS)
         self.assertEqual(self.engine.sampling.get("top_logprobs"), grab_api.MAX_PROBS)
+        self.assertNotIn(grab_api.WIDE_KEY, self.engine.sampling)
 
     def test_llama_bias_is_clamped_and_sent(self):
         code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "logit_bias": [[97, 1000]]})
@@ -190,6 +192,39 @@ class PolyWithLp(LpEngine):
 
 class PolyLp(Base):
     engine_cls = PolyWithLp
+
+    def test_wide_n_probs_only_with_logprobs_max(self):
+        """The engine says logprobs_max=4096: /completion asks for K above 20 through WIDE_KEY, and the GEN line
+        carries it; the OpenAI fields stay within 20."""
+        self.engine.info = {**PolyWithLp.info, "logprobs_max": 4096}
+        code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "n_probs": 4096})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(out["n_probs"], 4096)
+        self.assertEqual(self.engine.sampling.get("top_logprobs"), grab_api.MAX_PROBS)
+        self.assertEqual(self.engine.sampling.get(grab_api.WIDE_KEY), (4096,))
+        from serve.server import StrataEngine
+        self.assertIn(" logprobs=4096", StrataEngine.sampling_keys(self.engine.sampling))
+        code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "n_probs": 100000})
+        self.assertEqual(out["n_probs"], grab_api.WIDE_MAX_PROBS)
+
+    def test_engine_cap_below_the_request(self):
+        self.engine.info = {**PolyWithLp.info, "logprobs_max": 50}
+        code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "n_probs": 4096})
+        self.assertEqual((code, out["n_probs"]), (200, 50))
+
+    def test_a_client_cannot_widen_chat_logprobs(self):
+        """WIDE_KEY's value is a tuple: the same key in a JSON request (a list) does not reach the GEN line."""
+        self.engine.info = {**PolyWithLp.info, "logprobs_max": 4096}
+        code, out = self.post("/v1/chat/completions", {
+            "model": "strata", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1,
+            "logprobs": True, "top_logprobs": 20, grab_api.WIDE_KEY: [4096],
+            "chat_template_kwargs": {"enable_thinking": False}})
+        self.assertEqual(code, 200, out)
+        from serve.server import StrataEngine
+        keys = StrataEngine.sampling_keys(self.engine.sampling)
+        self.assertIn(" logprobs=20", keys)
+        self.assertNotIn("logprobs=4096", keys)
+        self.assertIsNone(grab_api.wide_k({grab_api.WIDE_KEY: [4096]}))
 
     def test_n_probs_on_poly(self):
         code, out = self.post("/completion", {"prompt": "x", "n_predict": 2, "n_probs": 2})

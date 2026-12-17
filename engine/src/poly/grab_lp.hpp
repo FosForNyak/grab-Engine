@@ -1,6 +1,6 @@
 // Grab layer (docs/GRAB.md): token probabilities for strata-poly.
 //
-// A GEN line may carry `logprobs=K` (0..20) and, with it, `allowed=a,b,c`.  After each `T <id>` the engine then
+// A GEN line may carry `logprobs=K` (0..kMaxK) and, with it, `allowed=a,b,c`.  After each `T <id>` the engine then
 // writes one `LP` line, in the format of Strata's own engine (engine/src/program/generate.cpp, emit_lp_line()), so
 // the server reads both engines the same way:
 //
@@ -21,7 +21,10 @@
 
 namespace strata::poly::grab_lp {
 
-constexpr int kMaxK = 20;   // the server's top_logprobs ceiling, and Strata's
+// Grab's /completion asks for up to 4096 ids per step (its lab rebuilds the hidden state from them); the server's
+// OpenAI routes still cap top_logprobs at 20 before a request gets here.  A line of 4096 entries is ~75 KB, and the
+// partial sort over the vocabulary costs well under a millisecond, so the cap is about the line, not the work.
+constexpr int kMaxK = 4096;
 
 struct Request {
     int k = -1;                     // -1: no LP lines (the default)
@@ -93,6 +96,17 @@ inline std::string line(const float* row, int n_vocab, int32_t token, const Requ
     }
     out += '\n';
     return out;
+}
+
+// The probability of `token` in `row` (n_vocab raw logits): the `pick` line of --top-probs with --follow, which
+// gives the probability of the text's own token even when it is not among the top N.
+inline double prob(const float* row, int n_vocab, int32_t token) {
+    if (row == nullptr || n_vocab <= 0 || token < 0 || token >= n_vocab) return NAN;
+    float mx = -INFINITY;
+    for (int i = 0; i < n_vocab; ++i) mx = std::max(mx, row[i]);
+    double se = 0.0;
+    for (int i = 0; i < n_vocab; ++i) se += std::exp((double) row[i] - (double) mx);
+    return std::exp((double) row[token] - (double) mx) / se;
 }
 
 inline void write(const float* row, int n_vocab, int32_t token, const Request& r) {
