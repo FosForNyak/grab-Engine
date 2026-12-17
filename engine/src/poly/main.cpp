@@ -788,6 +788,7 @@ struct Session {
     const std::vector<int32_t>* follow = nullptr;   // --follow: the answer's tokens, taken in place of the picks
     const float* picked_from = nullptr;             // the logits of the last token picked
     bool reads_logits = false;                      // something reads picked_from (--top-probs)
+    strata::poly::grab_lp::Prompt grab_prompt;      // Grab layer: PLP lines for this request's prompt (plogprobs=)
     long long asked = 0, reused = 0;   // prompt tokens of every request, and those of them not read again
     // Guesses at the tokens to come, checked a window at a time (Engine::window).  They come from the block some
     // files carry for it (Engine::draft), and from the conversation: when the last tokens repeat an earlier stretch
@@ -1189,7 +1190,12 @@ struct Session {
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
         drain_completed_prefix_saves();
-        r.resume = kept.resume(ids, prefill_only);
+        // Grab layer: with plogprobs= the rows from pfrom-1 on are read again for their logits, so the cached part it
+        // reuses must end by pfrom-1: it is looked up as for a prompt of the first pfrom tokens alone (resume <= n-1)
+        r.resume = grab_prompt.on() ? kept.resume(std::vector<int32_t>(ids.begin(), ids.begin() + grab_prompt.from))
+                                    : kept.resume(ids, prefill_only);
+        if (grab_prompt.on() && r.resume > grab_prompt.from - 1)   // Grab layer
+            throw std::runtime_error("plogprobs: the cache resumed past pfrom");
         // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
         if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
         const double resume_ms = ms_since(t0);
@@ -1236,6 +1242,7 @@ struct Session {
         const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
         Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
         if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
+        bool grab_scoring = false;   // Grab layer: the rows plogprobs= scores have started
         for (int64_t i = r.resume; i < n;) {
             if (stop.load()) {
                 r.finish = "cancel";
@@ -1254,13 +1261,29 @@ struct Session {
                 if (i >= im.at && i < im.at + im.n) in_picture = true;
                 else if (im.at > i && im.at < picture_at) picture_at = im.at;
             }
-            const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, n - 1) - i;
+            // Grab layer: the rows plogprobs= scores (pfrom-1 .. n-2) are read with their logits, not by read()
+            const bool scored = grab_prompt.on() && !last && i >= grab_prompt.from - 1;
+            const int64_t text_end = grab_prompt.on() ? std::min<int64_t>(n - 1, grab_prompt.from - 1) : n - 1;
+            const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, text_end) - i;
             const bool text = !pictures_any || text_run >= engine.max_rows();
             const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
                                                     text ? engine.max_read() : engine.max_rows(), most});
-            const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+            const int64_t m = scored ? kept.until_checkpoint(i, std::min<int64_t>({n - 1 - i, engine.max_rows(), most}))
+                                     : last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
             kept.before(i, last);
-            if (text && !last) {
+            if (scored) {   // Grab layer: one PLP line a row, for the prompt token after it
+                if (!std::exchange(grab_scoring, true)) engine.end_read();
+                const int nv = engine.n_vocab();
+                engine.eval_all_logits(ids.data() + i, (int) m, [&](int off, int count, const float* block) {
+                    for (int row = 0; row < count; ++row) {
+                        const size_t next = (size_t) (i + off + row + 1);
+                        const std::string l = strata::poly::grab_lp::prompt_line(block + (size_t) row * (size_t) nv, nv,
+                                                                                 (int64_t) next, ids[next], grab_prompt.k);
+                        std::fwrite(l.data(), 1, l.size(), stdout);
+                    }
+                });
+                std::fflush(stdout);
+            } else if (text && !last) {
                 kept.inside(i, m, due);
                 marks.clear();
                 for (const auto& d : due) marks.push_back({(int) d.first, d.second});
@@ -3490,6 +3513,7 @@ int serve(Session& ss) {
                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
                     ss.conv_cache_disk_mib);
     }
+    if (strata::poly::grab_lp::prompt_enabled()) std::printf(" prompt_logprobs=1");   // Grab layer: plogprobs=
     std::printf("\n");
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
@@ -5078,6 +5102,7 @@ int serve(Session& ss) {
             continue;
         }
         const strata::poly::grab_lp::Request lp_req = strata::poly::grab_lp::parse(line);   // Grab layer: logprobs=K
+        const strata::poly::grab_lp::Prompt gp_req = strata::poly::grab_lp::parse_prompt(line);   // Grab layer: plogprobs=K
         if (req_prefill_only && writing()) {
             std::printf("ERR prefill=1 requires all --batch slots to be idle\n");
             std::fflush(stdout);
@@ -5094,6 +5119,19 @@ int serve(Session& ss) {
             std::printf("ERR a token id is outside the vocabulary\n");
             std::fflush(stdout);
             continue;
+        }
+        if (gp_req.on()) {   // Grab layer: plogprobs= (grab_lp.hpp)
+            const char* no = !strata::poly::grab_lp::prompt_enabled() ? "the engine was started without --grab-prompt-probs"
+                             : !slots.empty()                         ? "not with --batch slots"
+                             : req_prefill_only                       ? "not with prefill=1"
+                             : !file.empty()                          ? "not with pictures"
+                             : gp_req.from >= n                       ? "pfrom is past the prompt's last token"
+                                                                      : nullptr;
+            if (no) {
+                std::printf("ERR plogprobs: %s\n", no);
+                std::fflush(stdout);
+                continue;
+            }
         }
         std::unique_ptr<PolyGrammarState> req_grammar;
         if (gen_gram.enabled()) {
@@ -5313,6 +5351,11 @@ int serve(Session& ss) {
                     ~ReadsLogits() { ss.reads_logits = false; }
                 } reads_logits_guard{ss};
                 ss.reads_logits = lp_req.on();
+                struct GrabPrompt {   // Grab layer: plogprobs= for this request only
+                    Session& ss;
+                    ~GrabPrompt() { ss.grab_prompt = {}; }
+                } grab_prompt_guard{ss};
+                ss.grab_prompt = gp_req;
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
@@ -6016,6 +6059,7 @@ void usage() {
                  "  --image-pad ID         the token whose runs in --tokens are the pictures' places, a token a row\n"
                  "  --dump-layers          print a checksum of every layer's stages to stderr\n"
                  "  --top-probs N          with --tokens: print the N most likely ids of every step to stderr\n"
+                 "  --grab-prompt-probs    serve: GEN takes plogprobs=K pfrom=F (PLP lines, Grab layer: docs/GRAB.md)\n"
                  "  --follow ID,ID,...     with --tokens: write these tokens in place of the ones picked, for\n"
                  "                         --top-probs of the same answer under other settings (--tokens, --follow\n"
                  "                         and --eos-ids also take @FILE: the list in that file)\n"
@@ -6832,6 +6876,7 @@ int main(int argc, char** argv) {
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
+        else if (a == "--grab-prompt-probs") o.all_logits = strata::poly::grab_lp::prompt_enabled() = true;   // Grab layer
         else if (a == "--max-new") max_new = std::atoll(val());
         else if (a == "--no-grammar") want_grammar = false;
         else if (a == "--json-schema") cli_json_schema = val();

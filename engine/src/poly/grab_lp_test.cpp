@@ -55,6 +55,29 @@ int main() {
 
     const std::vector<float> row = {1.0f, 3.0f, 2.0f, -1.0f, 3.0f};
     {
+        // prompt probabilities: plogprobs=K and pfrom=F, both needed, F at least 1
+        const gl::Prompt p = gl::parse_prompt("GEN 1 temperature=0 plogprobs=4096 pfrom=7 1,2,3,4,5,6,7,8");
+        expect(p.on() && p.k == 4096 && p.from == 7, "plogprobs and pfrom read");
+        expect(gl::parse_prompt("GEN 1 plogprobs=99999 pfrom=1 1,2").k == gl::kMaxK, "plogprobs capped at kMaxK");
+        expect(gl::parse_prompt("GEN 1 plogprobs=0 pfrom=1 1,2").on(), "plogprobs=0: the prompt token alone");
+        expect(!gl::parse_prompt("GEN 1 plogprobs=5 1,2").on(), "no pfrom: off");
+        expect(!gl::parse_prompt("GEN 1 plogprobs=5 pfrom=0 1,2").on(), "pfrom 0 (nothing before it): off");
+        expect(!gl::parse_prompt("GEN 1 pfrom=3 1,2,3,4").on(), "no plogprobs: off");
+        expect(!gl::parse_prompt("GEN 1 plogprobs=x pfrom=1 1,2").on(), "bad K: off");
+        expect(!gl::parse_prompt("GEN 1 1,2 plogprobs=3 pfrom=1").on(), "keys after the ids are not keys");
+        expect(!gl::parse("GEN 1 plogprobs=3 pfrom=1 1,2").on(), "prompt keys do not turn on LP lines");
+        expect(!gl::parse_prompt("GEN 1 logprobs=3 1,2").on(), "LP keys do not turn on PLP lines");
+    }
+    {
+        // the PLP line lists what an LP line lists, under its own name
+        gl::Request r;
+        r.k = 3;
+        const std::string lp = gl::line(row.data(), (int) row.size(), 2, r);
+        const std::string plp = gl::prompt_line(row.data(), (int) row.size(), 7, 2, 3);
+        expect(plp == "PLP 7" + lp.substr(2), "PLP = its position and LP's entries");
+        expect(gl::prompt_line(row.data(), (int) row.size(), 4, 9, 3) == "PLP 4 nan\n", "PLP token past the vocabulary");
+    }
+    {
         gl::Request r;
         r.k = 0;
         const std::string got = gl::line(row.data(), (int) row.size(), 2, r);

@@ -223,6 +223,22 @@ class Generate(unittest.TestCase):
         self.assertEqual(toks, [72, 105])
         self.assertEqual(list(e.lp_lines), [])
 
+    def test_plp_lines_go_to_the_request_that_asked(self):
+        """Grab layer: the engine's PLP lines (n_prompt_probs) are kept on the request's cancel Event by position."""
+        e = self.engine("RESUME 0", "PLP 1 -0.500000 2:-0.5 7:-1", "PLP 2 -0.250000 3:-0.25", "PP 3 3", "T 72",
+                        "DONE 3 3 0 1 length 0 0 0")
+        cancel = threading.Event()
+        cancel._grab_prompt_lines = {}
+        toks = [t for t in e.generate([1, 2, 3], 1, {"_grab_prompt_logprobs": (2, 1)}, cancel) if t is not None]
+        self.assertEqual(toks, [72])
+        self.assertIn(" plogprobs=2 pfrom=1", e.proc.stdin.getvalue())
+        self.assertEqual(cancel._grab_prompt_lines, {1: "PLP 1 -0.500000 2:-0.5 7:-1", 2: "PLP 2 -0.250000 3:-0.25"})
+
+    def test_plp_lines_nobody_asked_for_are_dropped(self):
+        e = self.engine("PLP 1 -0.5", "T 72", "DONE 3 3 0 1 length 0 0 0")
+        toks = [t for t in e.generate([1, 2], 1, {}, threading.Event()) if t is not None]
+        self.assertEqual(toks, [72])
+
     def test_a_consumer_that_stops_early_does_not_lose_the_done_read_after_the_token(self):
         # the DONE line was read while looking for the token's LP line: the drain must take it,
         # not wait for another

@@ -7,7 +7,9 @@ PolyStrata does not, so Grab's lab can talk to the model that is already loaded 
 - POST /tokenize    {"content": str, "with_pieces": bool}  ->  {"tokens": [id, ...]} or [{"id", "piece"}, ...]
 - POST /detokenize  {"tokens": [id, ...]}                  ->  {"content": str}
 - POST /completion  a raw prompt (no chat template) continued by the model, llama-server's request and reply shape
-                    (non-streaming).  `n_probs` K gives `completion_probabilities` with token ids.
+                    (non-streaming).  `n_probs` K gives `completion_probabilities` with token ids, and
+                    `n_prompt_probs` K with `prompt_probs_from` F gives `prompt_probabilities`: the top K before each
+                    prompt token from position F on, all read in one pass over the prompt.
 
 Safety: a prompt given as text is always plain text.  `<|im_start|>`, `<think>`, `<tool_call>` and every other
 control or special token written in it is encoded as the characters it is, never as the control token
@@ -23,8 +25,12 @@ Limits (read from the code, not measured):
   reports `logprobs=1` in its INFO line; the Flash-Next `strata` engine writes them.
 - with batch slots (`--parallel`) the engine writes LP lines only for one-token replies (`n_predict` 1).
 - `cache_prompt` and `id_slot` are accepted and ignored: the server's own prefix cache reuses a shared prefix.
+- `n_prompt_probs` needs strata-poly started with `--grab-prompt-probs` (its INFO says `prompt_logprobs=1`) and no
+  batch slots; it is a 400 otherwise.  The engine reads the rows from F-1 on again, so the prefix cache is reused
+  only up to F-1.
 
-The only change to upstream files is the routing in serve/server.py's _post (marked `Grab layer`).
+The changes to upstream files are the routing in serve/server.py's _post and two lines of the engine's GEN line and
+its reader (all marked `Grab layer`).
 """
 from __future__ import annotations
 
@@ -46,6 +52,11 @@ WIDE_MAX_PROBS = 4096
 WIDE_KEY = "_grab_logprobs"
 #: OpenAI's (and PolyStrata's logit_bias.py) range for a bias; llama-server takes any number
 MAX_BIAS = 100.0
+#: sampling key for the prompt's probabilities: a tuple (K, F), which no JSON request can produce, so only this layer
+#: sets it (the server's GEN line sends it as plogprobs=K pfrom=F, marked Grab layer)
+PROMPT_KEY = "_grab_prompt_logprobs"
+#: the attribute of a request's cancel Event where the engine's PLP lines go ({position: line}), set by completion()
+PROMPT_LINES = "_grab_prompt_lines"
 
 
 def vocab_size(svc) -> int | None:
@@ -137,6 +148,32 @@ def wide_k(sampling) -> int | None:
     return None
 
 
+def prompt_key(sampling) -> str:
+    """The GEN line's keys for PROMPT_KEY (the server's sampling_keys, Grab layer): " plogprobs=K pfrom=F", or ""."""
+    v = (sampling or {}).get(PROMPT_KEY)
+    if isinstance(v, tuple) and len(v) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in v) \
+            and 0 <= v[0] <= WIDE_MAX_PROBS and v[1] >= 1:
+        return f" plogprobs={v[0]} pfrom={v[1]}"
+    return ""
+
+
+def prompt_line(cancel, line: str) -> None:
+    """One "PLP <pos> <lp> id:lp ..." line of the engine (the server's line reader, Grab layer): kept on the request's
+    cancel Event when completion() asked for it, by position (a line read twice, after a retry, counts once)."""
+    got = getattr(cancel, PROMPT_LINES, None)
+    if not isinstance(got, dict):
+        return
+    f = line.split(maxsplit=2)
+    if len(f) >= 2 and f[1].isdigit():
+        got[int(f[1])] = line
+
+
+def prompt_probs_supported(svc) -> bool:
+    """Was the engine started with --grab-prompt-probs?  It says prompt_logprobs=1 in its INFO line."""
+    info = getattr(svc.engine, "info", None) or {}
+    return info.get("prompt_logprobs") == 1
+
+
 def logprobs_supported(svc) -> bool:
     """Does the running engine write LP lines?  An engine that says logprobs=1 does; strata-poly and Hy4-Flash
     do not yet (they skip the key, so the reply would carry no probabilities at all)."""
@@ -187,6 +224,25 @@ class IdEntries(LogprobEntries):
         b = self.raw(t)
         return {"id": t, "token": b.decode("utf-8", "replace"), "bytes": list(b), "logprob": lp}
 
+    def prompt(self, lines: dict, ids: list, start: int) -> list:
+        """The PLP lines as prompt_probabilities: one entry for each prompt position from `start` on, with the
+        prompt's own token and the engine's top K before it (the K most likely, as they are: the prompt's token is
+        not added to them).  ValueError when a position is missing or a line does not fit its token."""
+        out = []
+        for pos in range(start, len(ids)):
+            line = lines.get(pos)
+            f = line.split() if line else []
+            try:
+                lp = float(f[2])
+                alts = [(int(i), float(v)) for i, _, v in (x.partition(":") for x in f[3:])]
+            except (IndexError, ValueError):
+                raise RuntimeError(f"prompt_probabilities: the engine gave no line for position {pos}") from None
+            if not math.isfinite(lp) or not all(math.isfinite(v) for _, v in alts):
+                raise RuntimeError(f"prompt_probabilities: the engine's line for position {pos} is not finite")
+            alts.sort(key=lambda x: (-x[1], x[0]))
+            out.append({"pos": pos, **self.one(ids[pos], lp), "top_logprobs": [self.one(i, v) for i, v in alts[:self.k]]})
+        return out
+
 
 def handle(h, svc, path: str, req: dict) -> None:
     """One request of this layer; `h` is the server's request handler (its _json and, for /completion, its cancel)."""
@@ -218,10 +274,17 @@ def completion(svc, req: dict, cancel) -> dict:
     if isinstance(n_probs, bool) or not isinstance(n_probs, int) or n_probs < 0:
         raise ValueError("n_probs: a whole number, 0 or more")
     k = min(n_probs, WIDE_MAX_PROBS)                 # the engine's own cap is known once it is loaded (below)
+    pk = req.get("n_prompt_probs", 0)
+    if isinstance(pk, bool) or not isinstance(pk, int) or pk < 0:
+        raise ValueError("n_prompt_probs: a whole number, 0 or more")
     n_predict = S.token_limit(req.get("n_predict", req.get("max_tokens")), "n_predict") or 0
     ids = prompt_ids(svc, req.get("prompt", ""))
     if not ids:
         raise ValueError("prompt: empty")
+    p_from = req.get("prompt_probs_from", 1)
+    if pk and (isinstance(p_from, bool) or not isinstance(p_from, int) or not 1 <= p_from < len(ids)):
+        raise ValueError(f"prompt_probs_from: a position from 1 to {len(ids) - 1} (the prompt's first token has no "
+                         "probability before it)")
     sampling = {key: req[key] for key in ("temperature", "top_k", "top_p", "min_p", "seed", "presence_penalty",
                                           "frequency_penalty", "repeat_penalty", "repetition_penalty",
                                           "repeat_last_n", "penalty_last_n", "stop")
@@ -237,7 +300,13 @@ def completion(svc, req: dict, cancel) -> dict:
     if k and not logprobs_supported(svc):
         raise ValueError("n_probs: this engine (strata-poly) does not report token probabilities yet; "
                          "send n_probs 0, or see docs/GRAB.md")
+    if pk and not prompt_probs_supported(svc):
+        raise ValueError("n_prompt_probs: this engine does not report the prompt's probabilities; start strata-poly "
+                         "with --grab-prompt-probs (docs/GRAB.md), or send n_prompt_probs 0")
     k = min(k, max_probs(svc))
+    pk = min(pk, max_probs(svc))
+    if pk:
+        sampling[PROMPT_KEY] = (pk, p_from)
     if k:
         sampling["logprobs"], sampling["top_logprobs"] = True, min(k, MAX_PROBS)
         if k > MAX_PROBS:
@@ -256,7 +325,12 @@ def completion(svc, req: dict, cancel) -> dict:
     if k and S.batch_slots_on(svc.engine) and max_new != 1:
         raise ValueError("n_probs: with \"parallel\" (batch slots) the engine reports probabilities only for "
                          "n_predict 1")
+    if pk and S.batch_slots_on(svc.engine):
+        raise ValueError("n_prompt_probs: not with \"parallel\" (batch slots)")
     lp = IdEntries(svc, k, cancel) if k else None
+    plines = {}
+    if pk:
+        setattr(cancel, PROMPT_LINES, plines)
     text, probs, done = [], [], {}
     for kind, x in svc.run(ids, False, None, max_new, sampling, cancel, declared_only=True, suppress_tools=True):
         if kind == "event" and x.kind in ("content", "reasoning") and x.text:
@@ -276,6 +350,9 @@ def completion(svc, req: dict, cancel) -> dict:
     if lp is not None:
         out["completion_probabilities"] = probs
         out["tokens"] = [e["id"] for e in probs]
+    if pk:
+        out["n_prompt_probs"] = pk
+        out["prompt_probabilities"] = IdEntries(svc, pk).prompt(plines, ids, p_from)
     if done.get("timings"):
         out["timings"] = done["timings"]
     out.pop("prompt")

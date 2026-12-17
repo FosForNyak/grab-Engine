@@ -82,10 +82,24 @@
   `/completion` (до 4096 імовірностей на крок).
 - Перплексія й KL: `strata-poly --top-probs N --follow …` з рядками `pick` замість `llama-perplexity`.
 
-### Шар D: оцінка запиту за один прохід — пізніше
+### Шар D: оцінка запиту за один прохід — зроблено, на картці не перевірено
 
-- Віддавати імовірності токенів самого `prompt` (як `echo` / `prompt_logprobs`) через `eval_all_logits`, яким уже
-  користується `poly_logits_dump`. Так оцінка тексту з N токенів займе один прохід замість N запитів.
+- `strata-poly --grab-prompt-probs`: двигун при старті тримає місце для логітів кількох рядків одразу
+  (`Options::all_logits`, як `poly_logits_dump`; ~32 рядки × словник на картці) і пише `prompt_logprobs=1` у `INFO`.
+  Без ключа все як раніше.
+- Рядок `GEN` бере `plogprobs=K pfrom=F`: рядки запиту від `F-1` читаються через `eval_all_logits`, і для кожної
+  позиції `p` від `F` до кінця двигун пише `PLP <p> <logprob токена p> id:logprob …` (топ K з сирих логітів, той самий
+  формат і ті самі числа, що в `LP`). Кеш префікса береться лише до `F-1`. Відмова (`ERR plogprobs: …`): без ключа при
+  старті, з пакетними слотами (`--batch`), з картинками, з `prefill=1`, або коли `F` ≥ довжини запиту.
+- `POST /completion` бере `n_prompt_probs` K і `prompt_probs_from` F (1 за замовчуванням) і віддає
+  `prompt_probabilities`: `[{"pos", "id", "token", "bytes", "logprob", "top_logprobs": [...]}, …]` для позицій від F.
+  `top_logprobs` — рівно топ K двигуна (токен самого запиту до них не додається). K обрізається стелею двигуна
+  (`logprobs_max`), сервер ключ задає кортежем `_grab_prompt_logprobs`, якого JSON-запит задати не може. Без
+  `prompt_logprobs=1` у двигуна, чи з `"parallel"`, це 400.
+- Тести: `poly_grab_lp_test`, `serve/test_grab_api.py` (`PromptProbs`: один запит дає ті самі id і числа, що запит на
+  кожен токен), `serve/test_logprobs.py` (рядки `PLP` доходять до свого запиту).
+- Лабораторія Grab (`assets/lab/measure.py`, `Serve.each`) питає так один раз на приклад, якщо двигун знає ключ, і
+  інакше йде старим шляхом, запитом на кожен токен.
 
 ### Шар E: дрібниці — пізніше
 
@@ -160,8 +174,8 @@ git fetch upstream
 git merge upstream/main
 ```
 
-Конфлікт можливий лише в рядках з позначкою `Grab layer`: 8 у `terminal/serve/server.py`, ~18 у
-`engine/src/poly/main.cpp` і 3 у `engine/cmake/strata_poly.cmake`. Потім:
+Конфлікт можливий лише в рядках з позначкою `Grab layer` і блоках під ними: 11 рядків у `terminal/serve/server.py`,
+~70 у `engine/src/poly/main.cpp` і 3 у `engine/cmake/strata_poly.cmake`. Потім:
 `cd terminal && python -m pytest serve/test_grab_api.py serve/test_logprobs.py`.
 
 ## Як зібрати на своєму ПК (Windows, RTX 4060)
@@ -220,3 +234,14 @@ curl.exe -s http://127.0.0.1:8080/v1/chat/completions -d "{\"model\": \"strata\"
 - Швидкість відповіді з імовірностями може бути трохи нижчою: токен вибирається на CPU. Без них — як раніше.
 
 Якщо щось не так, збережи вивід і лог сервера: це перевіряється лише на справжній картці.
+
+Перевірка шару D: сервер з двигуном, запущеним з `--grab-prompt-probs` (додай його в `args` конфігу моделі; лабораторія
+Grab додає його своєму тимчасовому серверу сама):
+
+```powershell
+curl.exe -s http://127.0.0.1:8080/completion -d "{\"prompt\": \"Столиця України - Київ\", \"n_predict\": 1, \"n_prompt_probs\": 3, \"prompt_probs_from\": 2, \"temperature\": 0}"
+```
+
+У `prompt_probabilities` має бути запис на кожен токен запиту від другого, з `top_logprobs` з 3 варіантів. Для
+порівняння запит `n_probs` 3 на початок тексту до позиції `p` має дати ті самі id і майже ті самі числа, що запис
+`pos` = `p` (картка рахує ці два шляхи різними ядрами, тож останні знаки можуть трохи різнитися).

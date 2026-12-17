@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::poly::grab_lp {
@@ -32,12 +33,46 @@ struct Request {
     bool on() const { return k >= 0; }
 };
 
-// The logprobs= and allowed= keys of a GEN / GENI line (a BGEN is read as GEN 1 by then).  The key=value tokens come
-// after the command and its max_new; the first token without '=' ends them (the file or the ids).
-inline Request parse(const std::string& line) {
-    Request r;
+namespace detail {
+// "<head> <logprob of token> [<id>:<logprob> ...]\n" over `row` (n_vocab raw logits): the ids of `allowed`, or else
+// the k most likely (ties by the lower id).  Shared by the LP and PLP lines, so both list the same ids.
+inline std::string entries(const char* head, const float* row, int n_vocab, int32_t token, int k,
+                           const std::vector<int32_t>& allowed) {
+    if (row == nullptr || n_vocab <= 0 || token < 0 || token >= n_vocab) return std::string(head) + " nan\n";
+    float mx = -INFINITY;
+    for (int i = 0; i < n_vocab; ++i) mx = std::max(mx, row[i]);
+    double se = 0.0;
+    for (int i = 0; i < n_vocab; ++i) se += std::exp((double) row[i] - (double) mx);
+    const double lse = (double) mx + std::log(se);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%s %.6f", head, (double) row[token] - lse);
+    std::string out = buf;
+    const auto add = [&](int32_t id) {
+        std::snprintf(buf, sizeof(buf), " %d:%.6f", (int) id, (double) row[id] - lse);
+        out += buf;
+    };
+    if (!allowed.empty()) {
+        for (const int32_t id : allowed)
+            if (id != token && id >= 0 && id < n_vocab) add(id);   // an id past the vocabulary is left off
+    } else if (k > 0) {
+        const int kk = std::min(k, n_vocab);
+        std::vector<int32_t> ord((size_t) n_vocab);
+        for (int i = 0; i < n_vocab; ++i) ord[(size_t) i] = i;
+        std::partial_sort(ord.begin(), ord.begin() + kk, ord.end(),
+                          [&](int32_t a, int32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+        for (int j = 0; j < kk; ++j) add(ord[(size_t) j]);
+    }
+    out += '\n';
+    return out;
+}
+}  // namespace detail
+
+// The key=value tokens of a GEN / GENI line (a BGEN is read as GEN 1 by then): they come after the command and its
+// max_new; the first token without '=' ends them (the file or the ids).
+inline std::vector<std::pair<std::string, std::string>> keys(const std::string& line) {
+    std::vector<std::pair<std::string, std::string>> out;
     size_t p = line.find(' ');                       // past GEN / GENI
-    if (p == std::string::npos) return r;
+    if (p == std::string::npos) return out;
     while (p < line.size() && line[p] == ' ') ++p;
     p = line.find(' ', p);                           // past max_new
     while (p != std::string::npos && p < line.size()) {
@@ -46,11 +81,26 @@ inline Request parse(const std::string& line) {
         const std::string tok = line.substr(p, end - p);
         const size_t eq = tok.find('=');
         if (tok.empty() || eq == std::string::npos) break;
-        const std::string key = tok.substr(0, eq), v = tok.substr(eq + 1);
+        out.emplace_back(tok.substr(0, eq), tok.substr(eq + 1));
+        p = end;
+    }
+    return out;
+}
+
+// A whole number >= 0 written alone, or -1.
+inline long long whole(const std::string& v) {
+    char* e = nullptr;
+    const long long x = std::strtoll(v.c_str(), &e, 10);
+    return (e == v.c_str() || *e != '\0' || x < 0) ? -1 : x;
+}
+
+// The logprobs= and allowed= keys of a GEN / GENI line.
+inline Request parse(const std::string& line) {
+    Request r;
+    for (const auto& [key, v] : keys(line)) {
         if (key == "logprobs") {
-            char* e = nullptr;
-            const long k = std::strtol(v.c_str(), &e, 10);
-            r.k = (e == v.c_str() || *e != '\0' || k < 0) ? -1 : (int) std::min<long>(k, kMaxK);
+            const long long k = whole(v);
+            r.k = k < 0 ? -1 : (int) std::min<long long>(k, kMaxK);
         } else if (key == "allowed") {
             r.allowed.clear();
             size_t q = 0;
@@ -63,39 +113,55 @@ inline Request parse(const std::string& line) {
                 q = c + 1;
             }
         }
-        p = end;
     }
     return r;
 }
 
+// Prompt probabilities: a text scored in one pass (Grab's lab).  A GEN line may carry plogprobs=K (0..kMaxK) and
+// pfrom=F (1 <= F < the prompt's length).  The engine then reads the prompt from position F-1 on with the logits of
+// every row (Engine::eval_all_logits, as poly_logits_dump reads a text) and, before the answer, writes one line for
+// each prompt token from F on, in order:
+//
+//   PLP <logprob of that prompt token> [<id>:<logprob> ...]     (the K most likely ids, as in an LP line)
+//
+// The cached part of the prompt is reused only up to F-1.  The engine must have been started with
+// --grab-prompt-probs (Options::all_logits, ~32 rows of logits more on the card); its INFO then says prompt_logprobs=1.
+struct Prompt {
+    int k = -1;          // -1: no PLP lines (the default)
+    int64_t from = 0;    // the first prompt token scored
+    bool on() const { return k >= 0; }
+};
+
+inline Prompt parse_prompt(const std::string& line) {
+    Prompt p;
+    long long k = -1, from = -1;
+    for (const auto& [key, v] : keys(line)) {
+        if (key == "plogprobs") k = whole(v);
+        else if (key == "pfrom") from = whole(v);
+    }
+    if (k >= 0 && from >= 1) {
+        p.k = (int) std::min<long long>(k, kMaxK);
+        p.from = (int64_t) from;
+    }
+    return p;
+}
+
+// Was the engine started with --grab-prompt-probs?
+inline bool& prompt_enabled() {
+    static bool on = false;
+    return on;
+}
+
+// The PLP line of the prompt token `token` at position `pos`, scored from `row` (the logits after the token before
+// it): "PLP <pos> <lp> id:lp ...", the position first so a reader can tell a line it already has.
+inline std::string prompt_line(const float* row, int n_vocab, int64_t pos, int32_t token, int k) {
+    static const std::vector<int32_t> none;
+    return detail::entries(("PLP " + std::to_string(pos)).c_str(), row, n_vocab, token, k, none);
+}
+
 // The LP line for `token`, picked from `row` (n_vocab raw logits), newline included.
 inline std::string line(const float* row, int n_vocab, int32_t token, const Request& r) {
-    if (row == nullptr || n_vocab <= 0 || token < 0 || token >= n_vocab) return "LP nan\n";
-    float mx = -INFINITY;
-    for (int i = 0; i < n_vocab; ++i) mx = std::max(mx, row[i]);
-    double se = 0.0;
-    for (int i = 0; i < n_vocab; ++i) se += std::exp((double) row[i] - (double) mx);
-    const double lse = (double) mx + std::log(se);
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "LP %.6f", (double) row[token] - lse);
-    std::string out = buf;
-    const auto add = [&](int32_t id) {
-        std::snprintf(buf, sizeof(buf), " %d:%.6f", (int) id, (double) row[id] - lse);
-        out += buf;
-    };
-    if (!r.allowed.empty()) {
-        for (const int32_t id : r.allowed)
-            if (id != token && id >= 0 && id < n_vocab) add(id);   // an id past the vocabulary is left off
-    } else if (r.k > 0) {
-        const int kk = std::min(r.k, n_vocab);
-        std::vector<int32_t> ord((size_t) n_vocab);
-        for (int i = 0; i < n_vocab; ++i) ord[(size_t) i] = i;
-        std::partial_sort(ord.begin(), ord.begin() + kk, ord.end(),
-                          [&](int32_t a, int32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
-        for (int j = 0; j < kk; ++j) add(ord[(size_t) j]);
-    }
-    out += '\n';
-    return out;
+    return detail::entries("LP", row, n_vocab, token, r.k, r.allowed);
 }
 
 // The probability of `token` in `row` (n_vocab raw logits): the `pick` line of --top-probs with --follow, which

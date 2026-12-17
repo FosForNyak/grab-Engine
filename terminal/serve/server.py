@@ -2936,6 +2936,7 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
+        keys += grab_api.prompt_key(sampling)  # Grab layer: /completion's n_prompt_probs (serve/grab_api.py PROMPT_KEY)
         if not split:
             gid = sampling.get(GRAMMAR_KEY)
             if isinstance(gid, str) and gid and all(c in "0123456789abcdef" for c in gid):
@@ -5391,6 +5392,8 @@ class StrataEngine:
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     self._raise_if_closed_under(self.last.get("finish"), cancel)
                     return
+                elif line.startswith("PLP "):             # Grab layer: /completion's n_prompt_probs (serve/grab_api.py)
+                    grab_api.prompt_line(cancel, line)
                 elif line.startswith("ERR"):
                     done = True
                     self._raise_if_fatal_gpu(line)
