@@ -78,6 +78,7 @@ jobs:
         working-directory: terminal
         env:
           STRATA_NVCC: ${{ steps.cuda.outputs.CUDA_PATH }}\bin\nvcc.exe
+          GRAB_NO_GPU_RUNNER: "1"
         run: |
           & $env:STRATA_NVCC --version
           .\.venv\Scripts\python.exe tools\make_poly_release.py "$env:OUT"
