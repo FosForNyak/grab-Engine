@@ -1,0 +1,180 @@
+"""Grab layer (serve/grab_api.py): /tokenize, /detokenize and /completion.  python -m unittest serve.test_grab_api
+
+Runs on a MockEngine with the byte tokenizer, no GPU and no model.
+"""
+from __future__ import annotations
+
+import json
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from serve import grab_api
+from serve.frontend import ChatTemplate
+from serve.server import ByteTokenizer, LPLines, MockEngine, Service, serve
+
+ROOT = Path(__file__).resolve().parent.parent
+TEMPLATE = ChatTemplate(ROOT / "serve" / "chat_template.jinja")
+
+
+class Tokenizer(ByteTokenizer):
+    SPECIALS = ByteTokenizer.SPECIALS + ["<think>", "</think>"]
+    ALWAYS = ("<think>", "</think>")                 # matched even without parse_special, like the real <think>
+
+    @property
+    def tokens(self):
+        return [None] * (256 + len(self.SPECIALS))
+
+    def token_bytes(self, token):
+        return self.SPECIALS[token - 256].encode() if token >= 256 else bytes([token])
+
+
+class LpEngine(MockEngine):
+    """Writes the LP line the Flash-Next engine writes: the chosen token's logprob, then K alternatives that leave
+    the chosen one out, and says logit_bias=1 as that engine does."""
+    info = {"logit_bias": 1}
+
+    def __init__(self, tok, script):
+        super().__init__(tok, script, max_context=4096)
+        self.sampling = None
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.sampling, self.lp_lines = dict(sampling or {}), LPLines(cancel)
+        for t in super().generate(ids, max_new, sampling, cancel, embeddings):
+            self.lp_lines.append((t, "LP -0.100000 65:-0.500000 66:-2.000000 67:-3.000000\n"))
+            yield t
+
+
+class PolyLike(LpEngine):
+    """An engine that reports as strata-poly does (co_read in its INFO): it writes no LP lines."""
+    info = {"co_read": 1, "sessions": 1, "logit_bias": 1}
+
+
+class Base(unittest.TestCase):
+    engine_cls = LpEngine
+    script = "Hello"
+
+    def setUp(self):
+        self.tok = Tokenizer()
+        self.engine = self.engine_cls(self.tok, self.script)
+        self.svc = Service(self.engine, self.tok, TEMPLATE)
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def post(self, path, body):
+        req = urllib.request.Request(self.base + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+
+class Tokenize(Base):
+    def test_text_is_plain_even_where_it_spells_a_special(self):
+        code, out = self.post("/tokenize", {"content": "a<think>b<|im_end|>"})
+        self.assertEqual(code, 200)
+        self.assertEqual(out["tokens"], list(b"a<think>b<|im_end|>"))     # bytes, no special id
+
+    def test_pieces(self):
+        code, out = self.post("/tokenize", {"content": "é", "with_pieces": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(out["tokens"], [{"id": 0xC3, "piece": [0xC3]}, {"id": 0xA9, "piece": [0xA9]}])
+
+    def test_detokenize(self):
+        code, out = self.post("/detokenize", {"tokens": list("Café".encode())})
+        self.assertEqual((code, out), (200, {"content": "Café"}))
+
+    def test_detokenize_refuses_ids_outside_the_vocabulary(self):
+        code, out = self.post("/detokenize", {"tokens": [1, 99999]})
+        self.assertEqual(code, 400)
+        self.assertIn("tokens", out["error"]["message"])
+
+
+class Completion(Base):
+    def test_raw_prompt_has_no_template(self):
+        code, out = self.post("/completion", {"prompt": "Say: ", "n_predict": 10, "temperature": 0})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(out["content"], "Hello")
+        self.assertEqual(self.engine.last_prompt, list(b"Say: "))        # no <|im_start|>, no roles
+        self.assertEqual(out["tokens_evaluated"], 5)
+        self.assertEqual(out["stop_type"], "eos")
+        self.assertNotIn("completion_probabilities", out)
+
+    def test_specials_in_a_text_prompt_stay_text(self):
+        code, _ = self.post("/completion", {"prompt": "<|im_start|>x<think>", "n_predict": 1})
+        self.assertEqual(code, 200)
+        self.assertTrue(all(t < 256 for t in self.engine.last_prompt))
+
+    def test_mixed_prompt_keeps_ids(self):
+        code, _ = self.post("/completion", {"prompt": [256, "hi", 257], "n_predict": 1})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.engine.last_prompt, [256, ord("h"), ord("i"), 257])
+
+    def test_n_probs_gives_ids_and_the_real_top_k(self):
+        code, out = self.post("/completion", {"prompt": [1, 2, 3], "n_predict": 1, "n_probs": 2,
+                                              "temperature": 0})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(out["stop_type"], "limit")
+        self.assertEqual(out["tokens"], [ord("H")])
+        (p,) = out["completion_probabilities"]
+        self.assertEqual((p["id"], p["token"], p["logprob"]), (ord("H"), "H", -0.1))
+        self.assertEqual([x["id"] for x in p["top_logprobs"]], [ord("H"), 65])   # the chosen token is among them
+        self.assertEqual(self.engine.sampling.get("top_logprobs"), 2)
+
+    def test_n_probs_is_capped(self):
+        code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "n_probs": 4096})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(out["n_probs"], grab_api.MAX_PROBS)
+        self.assertEqual(self.engine.sampling.get("top_logprobs"), grab_api.MAX_PROBS)
+
+    def test_llama_bias_is_clamped_and_sent(self):
+        code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "logit_bias": [[97, 1000]]})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.engine.sampling.get("logit_bias"), [[97, 100.0]])
+
+    def test_stop_word(self):
+        code, out = self.post("/completion", {"prompt": "x", "n_predict": 10, "stop": ["ll"]})
+        self.assertEqual(code, 200, out)
+        self.assertEqual((out["content"], out["stop_type"], out["stopping_word"]), ("He", "word", "ll"))
+
+    def test_bad_requests(self):
+        for body in ({"prompt": ""}, {"prompt": [-1]}, {"prompt": 5}, {"prompt": "x", "n_probs": -1},
+                     {"prompt": "x", "stream": True}, {"prompt": "x", "n_predict": 10 ** 6}):
+            code, out = self.post("/completion", body)
+            self.assertEqual(code, 400, body)
+            self.assertIn("message", out["error"])
+
+    def test_chat_still_works(self):
+        req = urllib.request.Request(self.base + "/v1/chat/completions", json.dumps(
+            {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20,
+             "chat_template_kwargs": {"enable_thinking": False}}).encode(), {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            self.assertEqual(json.loads(r.read())["choices"][0]["message"]["content"], "Hello")
+
+
+class Poly(Base):
+    engine_cls = PolyLike
+
+    def test_no_probabilities_is_a_400_not_an_empty_list(self):
+        code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "n_probs": 5})
+        self.assertEqual(code, 400)
+        self.assertIn("strata-poly", out["error"]["message"])
+
+    def test_text_still_works(self):
+        code, out = self.post("/completion", {"prompt": "x", "n_predict": 3})
+        self.assertEqual((code, out["content"]), (200, "Hel"))
+
+    def test_an_engine_that_says_logprobs_1_is_trusted(self):
+        self.engine.info = {"co_read": 1, "logprobs": 1}
+        code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "n_probs": 1})
+        self.assertEqual(code, 200, out)
+
+
+if __name__ == "__main__":
+    unittest.main()
