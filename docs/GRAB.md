@@ -44,22 +44,30 @@
 Особливості:
 
 - Текст у `prompt` завжди простий текст: спецтокени в ньому не стають керуючими. Хто хоче спецтокени, передає їхні id.
-- `n_probs` обрізається до 20 (стеля двигуна), відповідь каже це в полі `n_probs`.
-- `logit_bias` обрізається до ±100 (лабораторія шле 1000).
+- `n_probs` обрізається до стелі двигуна з його рядка `INFO` (`logprobs_max`): 4096 для `strata-poly` з шаром B, 20 для
+  двигуна, що її не каже (Flash-Next). Відповідь каже, скільки взято, у полі `n_probs`. Маршрути OpenAI лишаються з
+  межею 20: ширше K іде лише ключем `_grab_logprobs` зі значенням-кортежем, якого JSON-запит задати не може.
+- `logit_bias` обрізається до ±100. Імовірності беруться із сирих логітів, до будь-якого bias, тож bias їх не змінює;
+  лабораторія його більше не шле.
 - На двигуні без `LP` (старий `strata-poly`) `n_probs` > 0 дає 400 з поясненням, а не порожній список. Двигун, що
   пише `logprobs=1` у своєму рядку `INFO` (шар B), перевірку проходить.
 - Без потоку (`stream`), запит іде через звичайну чергу сервера та кеш префіксів.
 
-Єдина зміна в коді upstream: 7 рядків маршрутизації в `terminal/serve/server.py` (`_post`), позначені `Grab layer`.
+Зміни в коді upstream: 7 рядків маршрутизації в `terminal/serve/server.py` (`_post`) і 1 рядок у рядку `GEN`
+(`sampling_keys`, ширше K), позначені `Grab layer`.
 Тести: `terminal/serve/test_grab_api.py`.
 
 ### Шар B: імовірності в `strata-poly` — зроблено, на картці не перевірено
 
-- Новий файл `engine/src/poly/grab_lp.hpp`: читає ключі `logprobs=K` (0..20) і `allowed=a,b,c` з рядка `GEN` і пише
+- Новий файл `engine/src/poly/grab_lp.hpp`: читає ключі `logprobs=K` (0..4096) і `allowed=a,b,c` з рядка `GEN` і пише
   `LP <logprob> id:logprob …` у тому ж форматі, що й двигун Flash-Next (`emit_lp_line` у
   `engine/src/program/generate.cpp`). Імовірності беруться з сирих логітів, до температури, штрафів і `logit_bias`.
-- `engine/src/poly/main.cpp`, 14 рядків з позначкою `Grab layer`: після кожного `T <id>` рядок `LP`, і `logprobs=1` у
-  рядку `INFO`. Логіти беруться так само, як для вже наявного `--top-probs` (`Session::picked_from`): з таким
+- `engine/src/poly/main.cpp`, рядки з позначкою `Grab layer`: після кожного `T <id>` рядок `LP`, і `logprobs=1
+  logprobs_max=4096` у рядку `INFO`. З `--top-probs N --follow …` у stderr після кожного рядка `top` ще рядок
+  `pick <id>:<p>`: імовірність самого тексту, навіть коли його токена немає серед N (лабораторія так рахує перплексію
+  без `llama-perplexity`).
+- Чому 4096 безпечно: рядок `LP` на 4096 записів важить ~75 КБ, частковий сорт по словнику менше мілісекунди; рядок
+  пишуть лише тим, хто попросив `logprobs`. Логіти беруться так само, як для вже наявного `--top-probs` (`Session::picked_from`): з таким
   запитом кожен токен вибирається на CPU, тому швидкий вибір на картці для нього вимкнено. Запити без `logprobs`
   працюють як раніше.
 - Довгі відповіді теж мають `LP` для кожного токена, і з MTP: кожен прийнятий токен проходить через той самий вибір
@@ -68,11 +76,11 @@
   `logprobs` тільки з `max_tokens` 1.
 - Тест `poly_grab_lp_test` (`engine/src/poly/grab_lp_test.cpp`) перевіряє ключі й формат рядка без картки.
 
-### Шар C: лабораторія Grab — після шару B
+### Шар C: лабораторія Grab — у Grab
 
-- `measure.py`: коли модель лабораторії та сама, що вже працює в PolyStrata, питати `/completion` у PolyStrata
-  замість окремого `llama-server`.
-- Перплексія й KL для Qwen4: `poly_logits_dump` на вивантаженій моделі (`/v1/unload` → дамп → `/v1/load`).
+- `measure.py` замість окремого `llama-server` запускає тимчасовий сервер цього форку з потрібним GGUF і питає його
+  `/completion` (до 4096 імовірностей на крок).
+- Перплексія й KL: `strata-poly --top-probs N --follow …` з рядками `pick` замість `llama-perplexity`.
 
 ### Шар D: оцінка запиту за один прохід — пізніше
 
@@ -135,7 +143,7 @@ git fetch upstream
 git merge upstream/main
 ```
 
-Конфлікт можливий лише в рядках з позначкою `Grab layer`: 7 у `terminal/serve/server.py`, 14 у
+Конфлікт можливий лише в рядках з позначкою `Grab layer`: 8 у `terminal/serve/server.py`, ~18 у
 `engine/src/poly/main.cpp` і 3 у `engine/cmake/strata_poly.cmake`. Потім:
 `cd terminal && python -m pytest serve/test_grab_api.py serve/test_logprobs.py`.
 

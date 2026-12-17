@@ -2930,6 +2930,7 @@ class StrataEngine:
         # the key, so an older engine answers exactly as it did).  Absent = no LP lines at all.
         k = top_logprobs(sampling)
         if k is not None:
+            k = grab_api.wide_k(sampling) or k     # Grab layer: /completion's K above 20 (serve/grab_api.py WIDE_KEY)
             keys += f" logprobs={k}"
             ids = allowed_ids(sampling)
             if ids:
