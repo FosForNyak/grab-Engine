@@ -17,7 +17,7 @@ control or special token written in it is encoded as the characters it is, never
 
 Limits (read from the code, not measured):
 - `n_probs` is capped at what the engine says in its INFO line (`logprobs_max`): 4096 for strata-poly with the Grab
-  layer, 20 for an engine that does not say (Flash-Next `strata`).  The reply says the K it used in `n_probs`.  The
+  layer, 20 for an engine that does not say (Flash-Next `strata`).  The reply gives the available width in `n_probs` and the negotiated ceiling in `n_probs_limit`.  The
   server's OpenAI routes keep their cap of 20: the wider K travels only in WIDE_KEY, which a JSON request cannot set.
 - `logit_bias` is clamped to +-100 (PolyStrata's own range).  The probabilities are read from the raw logits, before
   any bias, so a bias never changes them; with `n_predict` 1 it only changes which token the reply text holds.
@@ -213,7 +213,12 @@ class IdEntries(LogprobEntries):
                     continue
                 if not math.isfinite(lp) or not all(math.isfinite(v) for _, v in alts):
                     continue
-                if t not in {i for i, _ in alts}:
+                # Repeated ids are not distinct candidate tokens. Keep the best reported score.
+                distinct = {}
+                for i, v in alts:
+                    distinct[i] = max(v, distinct.get(i, v))
+                alts = list(distinct.items())
+                if t not in distinct:
                     alts.append((t, lp))
                 alts.sort(key=lambda x: (-x[1], x[0]))
                 out.append({**self.one(t, lp), "top_logprobs": [self.one(i, v) for i, v in alts[:self.k]]})
@@ -351,6 +356,10 @@ def completion(svc, req: dict, cancel) -> dict:
            "stopping_word": stop_word, "tokens_predicted": done.get("completion_tokens", len(probs)),
            "tokens_evaluated": len(ids), "truncated": False, "id_slot": 0, "n_probs": k}
     if lp is not None:
+        # The configured ceiling is not evidence the engine wrote that many distinct entries.
+        # Report the width available at every returned position, even for older backends.
+        out["n_probs_limit"] = k
+        out["n_probs"] = min((len(e["top_logprobs"]) for e in probs), default=0)
         out["completion_probabilities"] = probs
         out["tokens"] = [e["id"] for e in probs]
     if pk:
