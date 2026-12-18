@@ -1,0 +1,133 @@
+name: Publish Grab engine grab-v1
+on:
+  push:
+    branches: ['release/engine-grab-v1']
+    paths: ['.github/workflows/publish-grab-v1.yml']
+
+permissions:
+  contents: read
+
+concurrency: publish-grab-v1
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      TAG: grab-v1
+      GRAB_POLY_ARCHS: '75;86;89;120'
+      PYTHONUTF8: '1'
+    steps:
+      - name: Work folders
+        shell: pwsh
+        run: |
+          "OUT=$env:RUNNER_TEMP\poly" >> $env:GITHUB_ENV
+          "DIST=$env:RUNNER_TEMP\dist" >> $env:GITHUB_ENV
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: 42e6cd6ff074df5f4d19d0def8d1d09ff83c1862
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # CUDA 13.0 exactly: the CUDA libraries setup.py installs from pip are 13.0, and make_poly_release.py refuses
+      # any other nvcc. The local installer brings the whole toolkit (about 3 GB, 10-15 minutes).
+      - name: Install CUDA 13.0
+        id: cuda
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: "13.0.2"
+          method: local
+          use-github-cache: false
+
+      - name: Python environment for setup.py
+        shell: pwsh
+        working-directory: terminal
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-build.txt
+
+      - name: Build strata-poly and strata-vision
+        shell: pwsh
+        working-directory: terminal
+        env:
+          STRATA_NVCC: ${{ steps.cuda.outputs.CUDA_PATH }}\bin\nvcc.exe
+          GRAB_NO_GPU_RUNNER: "1"
+        run: |
+          & $env:STRATA_NVCC --version
+          .\.venv\Scripts\python.exe tools\make_poly_release.py "$env:OUT"
+          Get-ChildItem "$env:OUT\*.zip"
+
+      - name: Pack the Grab engine bundle
+        shell: pwsh
+        run: |
+          python tools\grab\bundle.py --poly "$env:OUT" --tag "$env:TAG" --out "$env:DIST" --target windows-x86_64
+          Copy-Item "$env:OUT\strata-poly-windows-x64-*.zip" "$env:DIST\"
+          Get-ChildItem "$env:DIST" | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-grab-v1
+          path: ${{ env.DIST }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-grab-v1
+          path: dist
+      - name: Check release files
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum --check ./*.sha256
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 3
+          unzip -tq strata-poly-windows-x64-*.zip
+          python3 - <<'PY'
+          import json, zipfile
+          with zipfile.ZipFile("polystrata-grab-grab-v1-windows-x64.zip") as z:
+              info = json.loads(z.read("GRAB-ENGINE.json"))
+              assert info["commit"] == "42e6cd6ff074df5f4d19d0def8d1d09ff83c1862" and info["tag"] == "grab-v1"
+              assert info["target"] == "windows-x86_64"
+              for key in ("terminal/python/python.exe","terminal/serve/grab_api.py","START-HERE.bat"):
+                  assert z.getinfo(key).file_size > 0, key
+              for exe in ("strata-poly.exe", "strata-vision.exe"):
+                  assert any(f.endswith("/" + exe) for f in z.namelist()), exe
+              assert z.testzip() is None
+              print(info)
+          PY
+      - name: Publish grab-v1 from the pinned main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET: 42e6cd6ff074df5f4d19d0def8d1d09ff83c1862
+          TAG: grab-v1
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          Ready-to-run Grab engine for Windows x64 with CUDA 13.0 (SM 75, 86, 89, 120).
+          
+          Grab downloads `polystrata-grab-grab-v1-windows-x64.zip` and verifies its SHA-256. The smaller strata-poly archive contains just the engine and vision binaries for setup. Model weights are downloaded separately.
+          
+          Includes one-pass prompt probabilities and validation of incomplete or duplicate top-K entries. The Windows CI build does not test inference on a physical GPU.
+          
+          Source commit `42e6cd6ff074df5f4d19d0def8d1d09ff83c1862`.
+          NOTES
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists. Stopping without changing it."
+            exit 1
+          fi
+          gh release create "$TAG" dist/* --target "$TARGET" --title "Grab Engine grab-v1" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release view "$TAG" --json tagName,isDraft,url,assets
