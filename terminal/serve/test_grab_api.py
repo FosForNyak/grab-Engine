@@ -132,7 +132,7 @@ class Completion(Base):
         """An engine that does not report logprobs_max (Flash-Next) keeps the cap of 20."""
         code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "n_probs": 4096})
         self.assertEqual(code, 200, out)
-        self.assertEqual(out["n_probs"], grab_api.MAX_PROBS)
+        self.assertEqual(out["n_probs_limit"], grab_api.MAX_PROBS)
         self.assertEqual(self.engine.sampling.get("top_logprobs"), grab_api.MAX_PROBS)
         self.assertNotIn(grab_api.WIDE_KEY, self.engine.sampling)
 
@@ -200,18 +200,25 @@ class PolyLp(Base):
         self.engine.info = {**PolyWithLp.info, "logprobs_max": 4096}
         code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "n_probs": 4096})
         self.assertEqual(code, 200, out)
-        self.assertEqual(out["n_probs"], 4096)
+        self.assertEqual(out["n_probs_limit"], 4096)
         self.assertEqual(self.engine.sampling.get("top_logprobs"), grab_api.MAX_PROBS)
         self.assertEqual(self.engine.sampling.get(grab_api.WIDE_KEY), (4096,))
         from serve.server import StrataEngine
         self.assertIn(" logprobs=4096", StrataEngine.sampling_keys(self.engine.sampling))
         code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "n_probs": 100000})
-        self.assertEqual(out["n_probs"], grab_api.WIDE_MAX_PROBS)
+        self.assertEqual(out["n_probs_limit"], grab_api.WIDE_MAX_PROBS)
+
+    def test_actual_width_for_short_lp_lines(self):
+        for k in (2, 4, 16):
+            code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "n_probs": k})
+            self.assertEqual(code, 200)
+            self.assertEqual((out["n_probs_limit"], out["n_probs"]), (k, 2))
+            self.assertEqual(len({x["id"] for x in out["completion_probabilities"][0]["top_logprobs"]}), 2)
 
     def test_engine_cap_below_the_request(self):
         self.engine.info = {**PolyWithLp.info, "logprobs_max": 50}
         code, out = self.post("/completion", {"prompt": "x", "n_predict": 1, "n_probs": 4096})
-        self.assertEqual((code, out["n_probs"]), (200, 50))
+        self.assertEqual((code, out["n_probs_limit"]), (200, 50))
 
     def test_a_client_cannot_widen_chat_logprobs(self):
         """WIDE_KEY's value is a tuple: the same key in a JSON request (a list) does not reach the GEN line."""
