@@ -21,8 +21,8 @@ Limits (read from the code, not measured):
   server's OpenAI routes keep their cap of 20: the wider K travels only in WIDE_KEY, which a JSON request cannot set.
 - `logit_bias` is clamped to +-100 (PolyStrata's own range).  The probabilities are read from the raw logits, before
   any bias, so a bias never changes them; with `n_predict` 1 it only changes which token the reply text holds.
-- `strata-poly` (Qwen4, GLM, DeepSeek...) does not write LP lines yet, so `n_probs` > 0 is a 400 there until it
-  reports `logprobs=1` in its INFO line; the Flash-Next `strata` engine writes them.
+- Grab builds of `strata-poly` advertise LP lines with `logprobs=1`. Older builds without that flag reject
+  `n_probs` > 0 with a 400. The Flash-Next `strata` engine also writes LP lines.
 - with batch slots (`--parallel`) the engine writes LP lines only for one-token replies (`n_predict` 1).
 - `cache_prompt` and `id_slot` are accepted and ignored: the server's own prefix cache reuses a shared prefix.
 - `n_prompt_probs` needs strata-poly started with `--grab-prompt-probs` (its INFO says `prompt_logprobs=1`) and no
@@ -175,8 +175,7 @@ def prompt_probs_supported(svc) -> bool:
 
 
 def logprobs_supported(svc) -> bool:
-    """Does the running engine write LP lines?  An engine that says logprobs=1 does; strata-poly and Hy4-Flash
-    do not yet (they skip the key, so the reply would carry no probabilities at all)."""
+    """Check INFO first, then recognize older backends that write LP lines without advertising them."""
     eng = svc.engine
     info = getattr(eng, "info", None) or {}
     if info.get("logprobs") == 1:
@@ -227,7 +226,7 @@ class IdEntries(LogprobEntries):
     def prompt(self, lines: dict, ids: list, start: int) -> list:
         """The PLP lines as prompt_probabilities: one entry for each prompt position from `start` on, with the
         prompt's own token and the engine's top K before it (the K most likely, as they are: the prompt's token is
-        not added to them).  ValueError when a position is missing or a line does not fit its token."""
+        not added to them). Raise RuntimeError on missing or incomplete engine output."""
         out = []
         for pos in range(start, len(ids)):
             line = lines.get(pos)
@@ -239,6 +238,9 @@ class IdEntries(LogprobEntries):
                 raise RuntimeError(f"prompt_probabilities: the engine gave no line for position {pos}") from None
             if not math.isfinite(lp) or not all(math.isfinite(v) for _, v in alts):
                 raise RuntimeError(f"prompt_probabilities: the engine's line for position {pos} is not finite")
+            # A partial row would silently advertise more candidates than it actually contains.
+            if len(alts) < self.k or len({i for i, _ in alts}) != len(alts):
+                raise RuntimeError(f"prompt_probabilities: expected {self.k} distinct candidates at position {pos}")
             alts.sort(key=lambda x: (-x[1], x[0]))
             out.append({"pos": pos, **self.one(ids[pos], lp), "top_logprobs": [self.one(i, v) for i, v in alts[:self.k]]})
         return out
@@ -304,8 +306,9 @@ def completion(svc, req: dict, cancel) -> dict:
         raise ValueError("n_prompt_probs: this engine does not report the prompt's probabilities; start strata-poly "
                          "with --grab-prompt-probs (docs/GRAB.md), or send n_prompt_probs 0")
     k = min(k, max_probs(svc))
-    pk = min(pk, max_probs(svc))
     if pk:
+        # The native writer can emit at most one candidate per vocabulary entry.
+        pk = min(pk, max_probs(svc), vocab_size(svc) or pk)
         sampling[PROMPT_KEY] = (pk, p_from)
     if k:
         sampling["logprobs"], sampling["top_logprobs"] = True, min(k, MAX_PROBS)
