@@ -9,6 +9,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 from serve import grab_api
 from serve.frontend import ChatTemplate
@@ -279,6 +280,25 @@ class PolyPromptEngine(PolyWithLp):
         yield t
 
 
+class PromptRows(unittest.TestCase):
+    """Exercise the native row reader without loading a tokenizer or starting a model."""
+
+    def row(self, line, k=2):
+        svc = SimpleNamespace(tok=Tokenizer(), stop_ids=set())
+        return grab_api.IdEntries(svc, k).prompt({1: line}, [2, 9], 1)[0]
+
+    def test_incomplete_or_duplicate_candidates_fail_the_row(self):
+        for line in ("PLP 1 -17.5", "PLP 1 -17.5 3:-0.2", "PLP 1 -17.5 3:-0.2 3:-0.4"):
+            with self.subTest(line=line), self.assertRaisesRegex(RuntimeError, "position 1"):
+                self.row(line)
+
+    def test_target_score_is_independent_of_k(self):
+        for k in (1, 2):
+            row = self.row("PLP 1 -17.5 3:-0.2 4:-0.4", k)
+            self.assertEqual((row["pos"], row["id"], row["logprob"]), (1, 9, -17.5))
+            self.assertEqual([v["id"] for v in row["top_logprobs"]], [3, 4][:k])
+
+
 class PromptProbs(Base):
     engine_cls = PolyPromptEngine
 
@@ -354,6 +374,23 @@ class PromptProbs(Base):
         code, out = self.post("/completion", {"prompt": "abc", "n_predict": 1, "n_prompt_probs": 4096})
         self.assertEqual((code, out["n_prompt_probs"]), (200, 3))
         self.assertIn(" plogprobs=3 pfrom=1", self.engine.keys)
+
+    def test_k_cannot_exceed_the_known_vocabulary(self):
+        size = len(self.tok.tokens)
+        original = self.engine.generate
+
+        def full_vocab(ids, max_new, sampling, cancel, embeddings=None):
+            yield from original(ids, max_new, sampling, cancel, embeddings)
+            # A retry replaces the row at this position, just as in the native reader.
+            candidates = " ".join(f"{i}:-6.0" for i in range(size))
+            grab_api.prompt_line(cancel, f"PLP 1 -6.0 {candidates}")
+
+        self.engine.generate = full_vocab
+        code, out = self.post("/completion", {"prompt": "ab", "n_predict": 1, "n_prompt_probs": 4096})
+        self.assertEqual(code, 200, out)
+        self.assertIn(f" plogprobs={size} pfrom=1", self.engine.keys)
+        self.assertEqual(out["n_prompt_probs"], size)
+        self.assertEqual(len(out["prompt_probabilities"][0]["top_logprobs"]), size)
 
 
 if __name__ == "__main__":
