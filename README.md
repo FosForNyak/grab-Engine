@@ -1,3 +1,88 @@
+# grab-Engine: PolyStrata for Grab
+
+This is a fork of [PolyStrata](https://github.com/simplexai-labs/PolyStrata) for the desktop chat app
+[Grab](https://github.com/FosForNyak/grab). The model runs here: a server with an OpenAI- and Anthropic-compatible API,
+and the `strata` and `strata-poly` engines. Grab downloads a ready-made engine from this fork's releases, so the PC
+needs no CUDA Toolkit, Visual Studio or Python.
+
+Grab is made of three repositories:
+
+| Repository | What it is |
+| --- | --- |
+| [grab](https://github.com/FosForNyak/grab) | the desktop app in Rust; it also holds the shared rules and the [contracts between the repositories](https://github.com/FosForNyak/grab/blob/main/docs/contracts.md) |
+| **grab-Engine** (this one) | the model server and engine, the Grab layer, engine releases for Windows |
+| [grab-Mobile](https://github.com/FosForNyak/grab-Mobile) | the client for Android phones, tablets, Android TV and iOS |
+
+Everything changed for Grab is described in [docs/GRAB.md](docs/GRAB.md) (in Ukrainian).
+
+## What the fork adds
+
+The changes sit in separate layers so that updates from PolyStrata merge without conflicts. In upstream code they are
+marked with a `Grab layer` comment.
+
+- **Layer A, the server** (`terminal/serve/grab_api.py`): routes in the `llama-server` format: `POST /tokenize`,
+  `POST /detokenize` and `POST /completion` with raw text and no chat template, token probabilities (`n_probs`) and
+  scores for the prompt itself (`n_prompt_probs`).
+- **Layer B, the `strata-poly` engine** (`engine/src/poly/grab_lp.hpp`): token probabilities (`LP` lines, up to 4096
+  candidates per step), so a request with `logprobs` on Qwen4 no longer returns an empty list.
+- **Layer D, scoring a prompt in one pass**: `strata-poly --grab-prompt-probs`.
+- **Releases for Grab** (`tools/grab/`, `.github/workflows/grab-release.yml`): the engine in one archive for Windows
+  x64, and a build from source on the user's PC (`tools/grab/build_local.py`).
+
+Layers B and D are covered by tests that run without a graphics card; they have not been checked on a real card yet.
+
+## Releases
+
+A `grab-vN` release is built by `.github/workflows/grab-release.yml` when a `grab-v*` tag is pushed: CUDA 13.0, for
+RTX 20, 30, 40 and 50 cards (`75;86;89;120`). A release holds:
+
+- `polystrata-grab-grab-vN-windows-x64.zip`: the whole PolyStrata as a first install leaves it, with its own Python
+  and CUDA libraries;
+- `polystrata-grab-grab-vN-windows-x64.zip.sha256`: the hash Grab checks before unpacking;
+- `strata-poly-windows-x64-<src>.zip`: the bare engine in PolyStrata's format.
+
+For new tags the packer also adds `grab-update-v1.json`, which Grab uses to update the engine by itself. The tag Grab
+uses is set in its `assets/engine.json`. The first release:
+[grab-v1](https://github.com/FosForNyak/grab-Engine/releases/tag/grab-v1).
+
+How to publish a release, check the archive by hand, build the engine on your own PC and check the layers with `curl`
+requests: [docs/GRAB.md](docs/GRAB.md).
+
+## Checks
+
+```sh
+cd terminal && python -m pytest serve/test_grab_api.py serve/test_logprobs.py
+python -m pytest tools/grab/test_bundle.py
+python tools/grab/test_build_local.py
+```
+
+The layer B test (`poly_grab_lp_test`) is built with the engine when `-DSTRATA_BUILD_TESTS=ON` is set. The other
+checks and the rules for PolyStrata's code are in [AGENTS.md](AGENTS.md): it comes from upstream and covers all of
+PolyStrata.
+
+## Updating from PolyStrata
+
+```sh
+git remote add upstream https://github.com/simplexai-labs/PolyStrata
+git fetch upstream
+git merge upstream/main
+```
+
+A conflict can only come up in lines marked `Grab layer` and in this introduction to the README. Details:
+[docs/GRAB.md](docs/GRAB.md#як-оновлюватись-з-polystrata).
+
+## Credits and license
+
+PolyStrata was created by [VecSzn](https://github.com/VecSzn). It is built on [Strata](https://github.com/Niko1221/Strata)
+by Niko1221 and uses parts of [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp). The fork is distributed on the
+same terms: the [MIT License](LICENSE), with third-party files and models under their own licenses
+([which ones](docs/HOW_IT_WORKS.md#license)). The CUDA libraries in releases come from NVIDIA's pip wheels, which the
+NVIDIA CUDA EULA allows to redistribute.
+
+PolyStrata's own README follows, unchanged. The translations linked below are translations of it.
+
+---
+
 <h1 align="center">PolyStrata</h1>
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md) · [한국어](README.ko.md)
