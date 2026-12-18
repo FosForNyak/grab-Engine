@@ -185,7 +185,7 @@ git merge upstream/main
 ~70 у `engine/src/poly/main.cpp` і 3 у `engine/cmake/strata_poly.cmake`. Потім:
 `cd terminal && python -m pytest serve/test_grab_api.py serve/test_logprobs.py`.
 
-`README.md` починається зі вступу про форк, а далі без змін іде README самого PolyStrata. Якщо upstream змінив
+`README.md` починається зі вступу про форк (англійською), а далі без змін іде README самого PolyStrata. Якщо upstream змінив
 початок свого README і git показав конфлікт, лиши наш вступ і під ним текст upstream цілком.
 
 ## Як зібрати на своєму ПК (Windows, RTX 4060)

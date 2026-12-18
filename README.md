@@ -1,53 +1,54 @@
-# grab-Engine: PolyStrata для Grab
+# grab-Engine: PolyStrata for Grab
 
-Це форк [PolyStrata](https://github.com/simplexai-labs/PolyStrata) для десктопного чату
-[Grab](https://github.com/FosForNyak/grab). Модель працює тут: сервер з API, сумісним з OpenAI та Anthropic, і двигуни
-`strata` та `strata-poly`. Grab качає готовий двигун з релізів цього форку, тож на ПК не потрібні ні CUDA Toolkit,
-ні Visual Studio, ні Python.
+This is a fork of [PolyStrata](https://github.com/simplexai-labs/PolyStrata) for the desktop chat app
+[Grab](https://github.com/FosForNyak/grab). The model runs here: a server with an OpenAI- and Anthropic-compatible API,
+and the `strata` and `strata-poly` engines. Grab downloads a ready-made engine from this fork's releases, so the PC
+needs no CUDA Toolkit, Visual Studio or Python.
 
-Grab складається з трьох репозиторіїв:
+Grab is made of three repositories:
 
-| Репозиторій | Що це |
+| Repository | What it is |
 | --- | --- |
-| [grab](https://github.com/FosForNyak/grab) | застосунок для ПК на Rust; там і спільні правила та [домовленості між репозиторіями](https://github.com/FosForNyak/grab/blob/main/docs/contracts.md) |
-| **grab-Engine** (цей) | сервер моделі й двигун, шар Grab, релізи двигуна для Windows |
-| [grab-Mobile](https://github.com/FosForNyak/grab-Mobile) | клієнт для Android, планшета, Android TV та iOS |
+| [grab](https://github.com/FosForNyak/grab) | the desktop app in Rust; it also holds the shared rules and the [contracts between the repositories](https://github.com/FosForNyak/grab/blob/main/docs/contracts.md) |
+| **grab-Engine** (this one) | the model server and engine, the Grab layer, engine releases for Windows |
+| [grab-Mobile](https://github.com/FosForNyak/grab-Mobile) | the client for Android phones, tablets, Android TV and iOS |
 
-Усе, що змінено для Grab, описано в [docs/GRAB.md](docs/GRAB.md).
+Everything changed for Grab is described in [docs/GRAB.md](docs/GRAB.md) (in Ukrainian).
 
-## Що додає форк
+## What the fork adds
 
-Зміни лежать окремими шарами, щоб оновлення з PolyStrata підтягувались без конфліктів. У коді upstream вони позначені
-коментарем `Grab layer`.
+The changes sit in separate layers so that updates from PolyStrata merge without conflicts. In upstream code they are
+marked with a `Grab layer` comment.
 
-- **Шар A, сервер** (`terminal/serve/grab_api.py`): маршрути у форматі `llama-server`: `POST /tokenize`,
-  `POST /detokenize` і `POST /completion` із сирим текстом без шаблону чату, імовірностями токенів (`n_probs`) та
-  оцінкою самого запиту (`n_prompt_probs`).
-- **Шар B, двигун `strata-poly`** (`engine/src/poly/grab_lp.hpp`): імовірності токенів (рядки `LP`, до 4096
-  кандидатів на крок), тож запит з `logprobs` на Qwen4 більше не повертає порожній список.
-- **Шар D, оцінка запиту за один прохід**: `strata-poly --grab-prompt-probs`.
-- **Релізи для Grab** (`tools/grab/`, `.github/workflows/grab-release.yml`): двигун одним архівом для Windows x64 і
-  збірка з коду на ПК користувача (`tools/grab/build_local.py`).
+- **Layer A, the server** (`terminal/serve/grab_api.py`): routes in the `llama-server` format: `POST /tokenize`,
+  `POST /detokenize` and `POST /completion` with raw text and no chat template, token probabilities (`n_probs`) and
+  scores for the prompt itself (`n_prompt_probs`).
+- **Layer B, the `strata-poly` engine** (`engine/src/poly/grab_lp.hpp`): token probabilities (`LP` lines, up to 4096
+  candidates per step), so a request with `logprobs` on Qwen4 no longer returns an empty list.
+- **Layer D, scoring a prompt in one pass**: `strata-poly --grab-prompt-probs`.
+- **Releases for Grab** (`tools/grab/`, `.github/workflows/grab-release.yml`): the engine in one archive for Windows
+  x64, and a build from source on the user's PC (`tools/grab/build_local.py`).
 
-Шари B і D перевірено тестами без відеокарти; на справжній картці їх ще не перевіряли.
+Layers B and D are covered by tests that run without a graphics card; they have not been checked on a real card yet.
 
-## Релізи
+## Releases
 
-Реліз `grab-vN` збирає `.github/workflows/grab-release.yml`, коли в репозиторій приходить тег `grab-v*`: CUDA 13.0,
-карти RTX 20, 30, 40 і 50 (`75;86;89;120`). У релізі лежать:
+A `grab-vN` release is built by `.github/workflows/grab-release.yml` when a `grab-v*` tag is pushed: CUDA 13.0, for
+RTX 20, 30, 40 and 50 cards (`75;86;89;120`). A release holds:
 
-- `polystrata-grab-grab-vN-windows-x64.zip`: увесь PolyStrata, як його лишає перше встановлення, зі своїм Python і
-  бібліотеками CUDA;
-- `polystrata-grab-grab-vN-windows-x64.zip.sha256`: хеш, який Grab звіряє перед розпаковкою;
-- `strata-poly-windows-x64-<src>.zip`: голий двигун у форматі PolyStrata.
+- `polystrata-grab-grab-vN-windows-x64.zip`: the whole PolyStrata as a first install leaves it, with its own Python
+  and CUDA libraries;
+- `polystrata-grab-grab-vN-windows-x64.zip.sha256`: the hash Grab checks before unpacking;
+- `strata-poly-windows-x64-<src>.zip`: the bare engine in PolyStrata's format.
 
-Пакувальник нових тегів додає ще `grab-update-v1.json`, з якого Grab оновлює двигун сам. Який тег бере Grab, записано в
-його `assets/engine.json`. Перший реліз: [grab-v1](https://github.com/FosForNyak/grab-Engine/releases/tag/grab-v1).
+For new tags the packer also adds `grab-update-v1.json`, which Grab uses to update the engine by itself. The tag Grab
+uses is set in its `assets/engine.json`. The first release:
+[grab-v1](https://github.com/FosForNyak/grab-Engine/releases/tag/grab-v1).
 
-Як випустити реліз, перевірити архів руками, зібрати двигун на своєму ПК і перевірити шари запитами `curl`:
-[docs/GRAB.md](docs/GRAB.md).
+How to publish a release, check the archive by hand, build the engine on your own PC and check the layers with `curl`
+requests: [docs/GRAB.md](docs/GRAB.md).
 
-## Перевірки
+## Checks
 
 ```sh
 cd terminal && python -m pytest serve/test_grab_api.py serve/test_logprobs.py
@@ -55,10 +56,11 @@ python -m pytest tools/grab/test_bundle.py
 python tools/grab/test_build_local.py
 ```
 
-Тест шару B (`poly_grab_lp_test`) збирається разом із двигуном з `-DSTRATA_BUILD_TESTS=ON`. Решта перевірок і правила
-для коду PolyStrata лежать в [AGENTS.md](AGENTS.md): він від upstream і стосується всього PolyStrata.
+The layer B test (`poly_grab_lp_test`) is built with the engine when `-DSTRATA_BUILD_TESTS=ON` is set. The other
+checks and the rules for PolyStrata's code are in [AGENTS.md](AGENTS.md): it comes from upstream and covers all of
+PolyStrata.
 
-## Оновлення з PolyStrata
+## Updating from PolyStrata
 
 ```sh
 git remote add upstream https://github.com/simplexai-labs/PolyStrata
@@ -66,18 +68,18 @@ git fetch upstream
 git merge upstream/main
 ```
 
-Конфлікт можливий лише в рядках з позначкою `Grab layer` і в цьому вступі до README. Подробиці:
+A conflict can only come up in lines marked `Grab layer` and in this introduction to the README. Details:
 [docs/GRAB.md](docs/GRAB.md#як-оновлюватись-з-polystrata).
 
-## Автори й ліцензія
+## Credits and license
 
-PolyStrata створив [VecSzn](https://github.com/VecSzn), він побудований на [Strata](https://github.com/Niko1221/Strata)
-від Niko1221 і використовує частини [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp). Форк поширюється на тих
-самих умовах: [ліцензія MIT](LICENSE), а файли третіх сторін і моделі мають свої ліцензії
-([які саме](docs/HOW_IT_WORKS.md#license)). Бібліотеки CUDA в релізах узято з колес NVIDIA на pip, їх дозволяє
-поширювати NVIDIA CUDA EULA.
+PolyStrata was created by [VecSzn](https://github.com/VecSzn). It is built on [Strata](https://github.com/Niko1221/Strata)
+by Niko1221 and uses parts of [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp). The fork is distributed on the
+same terms: the [MIT License](LICENSE), with third-party files and models under their own licenses
+([which ones](docs/HOW_IT_WORKS.md#license)). The CUDA libraries in releases come from NVIDIA's pip wheels, which the
+NVIDIA CUDA EULA allows to redistribute.
 
-Далі йде README самого PolyStrata без змін. Переклади іншими мовами (посилання нижче) теж його.
+PolyStrata's own README follows, unchanged. The translations linked below are translations of it.
 
 ---
 
