@@ -58,6 +58,23 @@ def sha256_file(p: Path) -> str:
     return h.hexdigest()
 
 
+def publish_update(dest: Path, tag: str, target: str, digest: str) -> None:
+    """Публікуємо лише сумісні збірки для керованого двигуна Windows."""
+    import re
+
+    if target != "windows-x86_64" or re.fullmatch(r"grab-v[1-9][0-9]{0,8}", tag) is None:
+        return
+    name = ASSET.format(tag=tag, target=TARGET_SHORT[target])
+    if dest.name != name or re.fullmatch(r"[a-f0-9]{64}", digest) is None:
+        raise ValueError("unexpected Grab release asset or digest")
+    meta = {"schema": 1, "layout": 1, "tag": tag, "target": target, "asset": name,
+            "size": dest.stat().st_size, "sha256": digest}
+    path = dest.with_name("grab-update-v1.json")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
 def git(*args: str) -> str:
     r = subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True)
     if r.returncode != 0:
@@ -167,6 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         zip_tree(tree, dest)
         digest = sha256_file(dest)
         (args.out / (name + ".sha256")).write_text(f"{digest}  {name}\n", encoding="utf-8")
+        publish_update(dest, args.tag, args.target, digest)
         print(f"{dest}\n  {dest.stat().st_size:,} bytes, sha256 {digest}")
     finally:
         if args.work is None:
