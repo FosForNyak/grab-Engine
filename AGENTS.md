@@ -93,3 +93,14 @@ follow it whether a person or an agent writes the text. The short version:
   [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md), compare against a same-day run of the build you are
   testing, and say what you did not test.
 - Open test requests and the hardware that is wanted are listed in [docs/TEST_REQUESTS.md](docs/TEST_REQUESTS.md).
+
+## This fork: PolyStrata for Grab
+
+This repository is a fork for [Grab](https://github.com/FosForNyak/grab), a desktop chat app. Everything above is
+upstream PolyStrata's and applies as written. The fork's own changes are separate layers described in
+[docs/GRAB.md](docs/GRAB.md); read it before touching anything Grab uses (`terminal/serve/grab_api.py`,
+`tools/grab/`, `.github/workflows/grab-release.yml`), and keep upstream files untouched so upstream merges stay clean.
+
+The home repository for work on Grab is `grab` (`../grab`, private): its `AGENTS.md` points at this fork and at
+grab-Mobile, and its `docs/contracts.md` lists what Grab expects from this fork (release asset names, the `grab-v*`
+tags, the Grab-layer routes). Start a change that crosses repositories there.
