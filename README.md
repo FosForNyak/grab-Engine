@@ -1,3 +1,86 @@
+# grab-Engine: PolyStrata для Grab
+
+Це форк [PolyStrata](https://github.com/simplexai-labs/PolyStrata) для десктопного чату
+[Grab](https://github.com/FosForNyak/grab). Модель працює тут: сервер з API, сумісним з OpenAI та Anthropic, і двигуни
+`strata` та `strata-poly`. Grab качає готовий двигун з релізів цього форку, тож на ПК не потрібні ні CUDA Toolkit,
+ні Visual Studio, ні Python.
+
+Grab складається з трьох репозиторіїв:
+
+| Репозиторій | Що це |
+| --- | --- |
+| [grab](https://github.com/FosForNyak/grab) | застосунок для ПК на Rust; там і спільні правила та [домовленості між репозиторіями](https://github.com/FosForNyak/grab/blob/main/docs/contracts.md) |
+| **grab-Engine** (цей) | сервер моделі й двигун, шар Grab, релізи двигуна для Windows |
+| [grab-Mobile](https://github.com/FosForNyak/grab-Mobile) | клієнт для Android, планшета, Android TV та iOS |
+
+Усе, що змінено для Grab, описано в [docs/GRAB.md](docs/GRAB.md).
+
+## Що додає форк
+
+Зміни лежать окремими шарами, щоб оновлення з PolyStrata підтягувались без конфліктів. У коді upstream вони позначені
+коментарем `Grab layer`.
+
+- **Шар A, сервер** (`terminal/serve/grab_api.py`): маршрути у форматі `llama-server`: `POST /tokenize`,
+  `POST /detokenize` і `POST /completion` із сирим текстом без шаблону чату, імовірностями токенів (`n_probs`) та
+  оцінкою самого запиту (`n_prompt_probs`).
+- **Шар B, двигун `strata-poly`** (`engine/src/poly/grab_lp.hpp`): імовірності токенів (рядки `LP`, до 4096
+  кандидатів на крок), тож запит з `logprobs` на Qwen4 більше не повертає порожній список.
+- **Шар D, оцінка запиту за один прохід**: `strata-poly --grab-prompt-probs`.
+- **Релізи для Grab** (`tools/grab/`, `.github/workflows/grab-release.yml`): двигун одним архівом для Windows x64 і
+  збірка з коду на ПК користувача (`tools/grab/build_local.py`).
+
+Шари B і D перевірено тестами без відеокарти; на справжній картці їх ще не перевіряли.
+
+## Релізи
+
+Реліз `grab-vN` збирає `.github/workflows/grab-release.yml`, коли в репозиторій приходить тег `grab-v*`: CUDA 13.0,
+карти RTX 20, 30, 40 і 50 (`75;86;89;120`). У релізі лежать:
+
+- `polystrata-grab-grab-vN-windows-x64.zip`: увесь PolyStrata, як його лишає перше встановлення, зі своїм Python і
+  бібліотеками CUDA;
+- `polystrata-grab-grab-vN-windows-x64.zip.sha256`: хеш, який Grab звіряє перед розпаковкою;
+- `strata-poly-windows-x64-<src>.zip`: голий двигун у форматі PolyStrata.
+
+Пакувальник нових тегів додає ще `grab-update-v1.json`, з якого Grab оновлює двигун сам. Який тег бере Grab, записано в
+його `assets/engine.json`. Перший реліз: [grab-v1](https://github.com/FosForNyak/grab-Engine/releases/tag/grab-v1).
+
+Як випустити реліз, перевірити архів руками, зібрати двигун на своєму ПК і перевірити шари запитами `curl`:
+[docs/GRAB.md](docs/GRAB.md).
+
+## Перевірки
+
+```sh
+cd terminal && python -m pytest serve/test_grab_api.py serve/test_logprobs.py
+python -m pytest tools/grab/test_bundle.py
+python tools/grab/test_build_local.py
+```
+
+Тест шару B (`poly_grab_lp_test`) збирається разом із двигуном з `-DSTRATA_BUILD_TESTS=ON`. Решта перевірок і правила
+для коду PolyStrata лежать в [AGENTS.md](AGENTS.md): він від upstream і стосується всього PolyStrata.
+
+## Оновлення з PolyStrata
+
+```sh
+git remote add upstream https://github.com/simplexai-labs/PolyStrata
+git fetch upstream
+git merge upstream/main
+```
+
+Конфлікт можливий лише в рядках з позначкою `Grab layer` і в цьому вступі до README. Подробиці:
+[docs/GRAB.md](docs/GRAB.md#як-оновлюватись-з-polystrata).
+
+## Автори й ліцензія
+
+PolyStrata створив [VecSzn](https://github.com/VecSzn), він побудований на [Strata](https://github.com/Niko1221/Strata)
+від Niko1221 і використовує частини [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp). Форк поширюється на тих
+самих умовах: [ліцензія MIT](LICENSE), а файли третіх сторін і моделі мають свої ліцензії
+([які саме](docs/HOW_IT_WORKS.md#license)). Бібліотеки CUDA в релізах узято з колес NVIDIA на pip, їх дозволяє
+поширювати NVIDIA CUDA EULA.
+
+Далі йде README самого PolyStrata без змін. Переклади іншими мовами (посилання нижче) теж його.
+
+---
+
 <h1 align="center">PolyStrata</h1>
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md) · [한국어](README.ko.md)
